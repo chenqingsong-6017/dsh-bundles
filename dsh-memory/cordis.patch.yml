@@ -13,7 +13,7 @@
         # 存储预算：记忆总量上限（字符），超了拒绝写入而不是悄悄淘汰
         # v3.21：8000 → 12000。⚠ 这里会**覆盖代码里的 DEFAULT_MAX_BYTES**：
         # 只改代码默认值而不改这一行，生产上仍然是 8000（2026-10-30 实测踩到）。
-        maxBytes: 12000
+        maxBytes: 16000
         # v4.15：冷层预算（inject:false 条目——只检索、不进 prompt）。
         # 和 maxBytes 分开的理由：热层决定每轮 prompt 成本，冷层只是检索库体量；
         # 取经 Letta（context-constitution：storage 无限、瓶颈在 context window；constants 里 5000 vs 50000 差 10×）。
@@ -44,6 +44,10 @@
         # （2026-10-31 实测：清掉的规则在重启后被重新自动入库）→ 本 profile 关掉。
         # 保留 captureCandidates，用户消息里的偏好仍会自动进候选池。
         captureRuleFiles: false
+        # 2026-11-16：maxRelevant 从 profile 覆盖块迁回本文件（唯一配置源）。
+        # 教训：profile 里写 `- id: memory` + `config:` 会**整份替换**本文件 config（不是深合并），
+        # 实测把 storeDir/storage/retrieval 一起顶掉 → 记忆库切回默认 JSON 旧库（59 条 vs sqlite 164 条）。
+        maxRelevant: 3
         # v2.3：相关性覆盖率下限（top 分数 ÷ 查询 idf 总和，0-1，语料规模无关）；低于它宁可不注入相关全文
         # 默认 0.15（用 36 题微基准校准：正例最低 0.186、负例最高 0.128）；想更保守可调 0.18-0.2
         # relevanceFloor: 0.15

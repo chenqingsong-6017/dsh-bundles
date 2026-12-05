@@ -1957,7 +1957,7 @@ export function createStore({ ctx, config, maxBytes, maxColdBytes, maxInjectChar
       query,
       ...(typeof scope === 'string' && scope !== '' ? { scope } : {}),
       ...(typeof cwd === 'string' && cwd !== '' ? { cwd } : {}),
-      ...(relevanceFloor !== undefined ? { relevanceFloor } : {}),
+      ...(relevanceFloor !== undefined ? { relevanceFloor } : {}), ...(Number.isInteger(config?.maxRelevant) && config.maxRelevant > 0 ? { maxRelevant: config.maxRelevant } : {}),
       ...(stats ? { stats } : {}),
     })
 

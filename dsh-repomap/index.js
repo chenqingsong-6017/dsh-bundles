@@ -9,7 +9,8 @@
  * 本插件的取舍（取长补短，但按 DSH 的边界落地）：
  *   - DSH 插件是纯 JS、无常驻构建，装 tree-sitter + 预编译 wasm 代价太大 → 用**按语言的正则抽取**
  *     代替 AST。精度不如 tree-sitter，但零依赖、启动快、对 JS/TS/Python/Go/Rust 等够用。
- *   - 排序不做完整 PageRank，用"跨文件被引用次数"做一遍加权（Aider 图排序的廉价近似）。
+ *   - 排序做引用图 PageRank（2026-11-16 取经 Aider 后实现，见 lib/rank.js）：referee→definer 边权重
+ *     = 标识符乘子 × sqrt(提及次数)；不再用"跨文件被引用次数"的廉价近似。
  *   - **按需调用**，不往每轮提示里注入：地图很吃 token，需要时让 agent 自己调 `repo_map`。
  *   - 预算单位用**字符**（maxChars）而不是 token：DSH 没有统一 tokenizer，字符是稳定可验的。
  *
@@ -27,6 +28,8 @@
 import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
 import path from 'node:path'
+
+import { rankFilesByGraph } from './lib/rank.js'
 
 export const name = 'dsh-repomap'
 // workingDirectory 必须声明：不声明就拿不到会话工作目录，默认根会落到插件进程 cwd（profile 目录）。
@@ -391,22 +394,7 @@ export function createScanCache(options = {}) {
   }
 }
 
-function rankFiles(files) {
-  const global = new Map()
-  for (const file of files) {
-    for (const [word, count] of file.words) global.set(word, (global.get(word) ?? 0) + count)
-  }
-  for (const file of files) {
-    let score = 0
-    for (const symbol of file.symbols) {
-      const total = global.get(symbol.name) ?? 0
-      const own = file.words.get(symbol.name) ?? 0
-      score += Math.max(0, total - own)
-    }
-    file.score = score
-  }
-  return [...files].sort((a, b) => b.score - a.score || b.symbols.length - a.symbols.length || a.rel.localeCompare(b.rel))
-}
+
 
 const text = (value) => ({ type: 'text', text: value })
 
@@ -530,7 +518,7 @@ export function apply(ctx, config) {
 
   function buildMap(root, maxChars) {
     const { files, state } = scanner.scan(root)
-    const ranked = rankFiles(files)
+    const ranked = rankFilesByGraph(files)
     const truncatedSymbols = ranked.reduce((sum, file) => sum + (file.symbolsTruncated ?? 0), 0)
     const notes = []
     if (state.skippedLarge > 0) notes.push(`已跳过超大文件 ${state.skippedLarge} 个（>512KB）`)
@@ -569,7 +557,7 @@ export function apply(ctx, config) {
     tools.register({
       name: 'repo_map',
       description:
-        'Show a ranked map of the workspace: source files ordered by how much their symbols are referenced elsewhere, with their top-level symbols, fitted to a character budget. Use it to decide which files matter before searching or reading.',
+        'Show a ranked map of the workspace: source files ordered by reference-graph PageRank (files depended on by important files rank higher), with their top-level symbols, fitted to a character budget.',
       parameters: {
         type: 'object',
         properties: {

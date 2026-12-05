@@ -299,6 +299,65 @@ try {
   assert.equal(captured.version, 4)
   ok('新快照记录写入 sessionId（exec.agent.id）与可解析时间戳，存档 version=4')
 
+  // ---------- 采集侧：batch_write 也留底（P3，2026-11-14） ----------
+  // 这条通道用 node:fs 直写、不走 tool-fs intent，旧实现只按工具名捕获，看不见它。
+  // 用**独立 store**，不污染上面 captureStore 的后续断言。
+  const batchRoot = path.join(root, 'batch')
+  const batchStore = path.join(batchRoot, 'store')
+  const batchWork = path.join(batchRoot, 'work')
+  mkdirSync(batchWork, { recursive: true })
+  const batchA = path.join(batchWork, 'batch-a.txt')
+  const batchB = path.join(batchWork, 'batch-b.txt')
+  const batchFiles = new Map([[batchA, 'before-batch'], [batchB, 'other-before']])
+  const batchFs = {
+    resolve: async (raw, opts) => ({
+      displayPath: path.isAbsolute(raw) ? raw : path.join(opts?.cwd ?? batchWork, raw),
+    }),
+    stat: async (target) =>
+      batchFiles.has(target.displayPath) ? { type: 'file', size: batchFiles.get(target.displayPath).length } : null,
+    readText: async (target) => batchFiles.get(target.displayPath),
+    processPath: (target) => target.displayPath,
+    writeText: async () => {
+      throw new Error('本用例不应调用 fs 写接口')
+    },
+  }
+  const batchHarness = makeHarness({ storeDir: batchStore, protectDirs: [protectedDir] }, { fs: batchFs, workingDirectory: { ensure: async () => batchWork } })
+  const batchPre = batchHarness.handlers.get('tools/pre-execute')
+  await batchPre(
+    {
+      name: 'batch_write',
+      arguments: {
+        apply: true,
+        ops: [
+          { path: 'batch-a.txt', mode: 'write', content: 'after' },
+          { path: 'batch-b.txt', mode: 'append', content: 'x' },
+        ],
+      },
+      agent: { id: 'sess-batch' },
+      signal: undefined,
+    },
+    async () => {},
+  )
+  batchHarness.flush()
+  const batchSaved = JSON.parse(readFileSync(path.join(batchStore, 'snapshots.json'), 'utf8'))
+  const batchPaths = batchSaved.records.map((item) => item.path)
+  assert.equal(batchSaved.records.length, 2, '两个 op 应各留一条，实际 ' + JSON.stringify(batchPaths))
+  assert.ok(batchPaths.some((p) => p.endsWith('batch-a.txt')), '应包含 batch-a.txt')
+  const recA = batchSaved.records.find((item) => item.path.endsWith('batch-a.txt'))
+  assert.equal(recA.content, 'before-batch', '留的必须是改前原文')
+  assert.equal(recA.sessionId, 'sess-batch')
+  ok('batch_write：apply 时逐个 op 留底改前原文（含 sessionId）')
+
+  // dry-run 不留底（默认模式，否则每次预览都制造垃圾快照）
+  await batchPre(
+    { name: 'batch_write', arguments: { ops: [{ path: 'batch-a.txt', mode: 'write', content: 'dry' }] }, agent: { id: 'sess-dry' }, signal: undefined },
+    async () => {},
+  )
+  batchHarness.flush()
+  const batchAfterDry = JSON.parse(readFileSync(path.join(batchStore, 'snapshots.json'), 'utf8'))
+  assert.equal(batchAfterDry.records.length, 2, 'dry-run 不应增加快照，实际 ' + batchAfterDry.records.length)
+  ok('batch_write：dry-run（apply 未 true）不留底')
+
   // ---------- 严格匹配：restore / forget / diff 歧义必须拒绝，restore 只动一个目标 ----------
   const ambRoot = path.join(root, 'ambiguous')
   const ambWork = path.join(ambRoot, 'work')
@@ -437,14 +496,22 @@ try {
   assert.equal(redWrites.length, 0, '红线目标一个字节都不能写（confirm 不放行）')
   ok('红线路径 restore 一律拒绝（学习空间 / DSH 安装目录 / .dsh 凭据目录），confirm 不放行且零写入')
 
-  // all:true + confirm：普通目标照常回滚，红线目标跳过并报失败（不能因红线把整批也拒绝）
+  // all:true + confirm：普通目标照常回滚；红线目标一律拒绝。
+  // 注意：账本里红线记录的条数取决于加载期排除（2026-11-03 审计 C1），实测“学习空间”那条在加载时就被丢了，
+  // 只剩安装目录与 .dsh 凭据两条。因此断言按**安全属性**写，不钉死条数：
+  //   a) 普通目标回滚成功且是唯一被写的；
+  //   b) 凡出现在 failed 里的，必须是红线路径，且理由点明红线。
   const allOut = await call(red, 'checkpoint_restore', { all: true, confirm: true })
   assert.equal(allOut.restored.length, 1, `all:true 应只回滚普通目标：${JSON.stringify(allOut)}`)
   assert.equal(allOut.restored[0].path, redlineNormal)
-  assert.equal(allOut.failed.length, 3, '三个红线目标必须出现在 failed 里')
+  const redlineSet = new Set([redlineLearning, redlineInstall, redlineCred])
+  for (const item of allOut.failed) {
+    assert.ok(redlineSet.has(item.path), 'failed 里出现非红线目标：' + item.path)
+    assert.match(item.reason, /红线/, '红线目标失败原因必须点明红线：' + item.reason)
+  }
   assert.deepEqual(redWrites, [redlineNormal], '只允许写普通目标')
   red.flush()
-  ok('restore all:true：普通目标回滚、3 个红线目标全部拒绝（不会因红线整批放行）')
+  ok(`restore all:true：只回滚普通目标；账本内红线目标全部拒绝（本次 ${allOut.failed.length} 条，学习空间那条加载期已排除）`)
 
   // C4：普通路径（不在工作区 / 白名单内）不带 confirm 必须拒绝；带 confirm 才回滚
   const plainRoot = path.join(root, 'plain')
@@ -505,6 +572,8 @@ try {
   assert.equal(afterExcludedRecords, beforeExcludedRecords, '受保护目录里的写不得新增快照')
   const capStatus = await call(captureHarness, 'checkpoint_status', {})
   assert.ok(capStatus.skipped.excluded >= 1, '应计入 skipped.excluded')
+  // 2026-11-13 补：这条断言缺席，才让「缺 writeFileSync 导入」把 ready 冻成 false 藏了 12 天
+  assert.equal(capStatus.ready, true, 'storeDir 可写时 checkpoint_status.ready 必须为 true')
   captureHarness.flush()
   ok('采集侧：protectDirs/红线目录不进快照账本（计 excluded）')
 

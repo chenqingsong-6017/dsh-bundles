@@ -1,6 +1,6 @@
 # dsh-projcache-delta --- 会话投影缓存的增量 checkpoint（治本实现）
 
-> 状态：真机实验层（2026-11-12）。上游提案：_research/session-projection-cache-incremental-checkpoint.md。
+> 状态：真机实验层（2026-11-12 立；2026-11-16 已对齐 0.2.2-rc.3 宿主）。上游提案：_research/session-projection-cache-incremental-checkpoint.md。
 > 影响面：所有 profile / 所有长会话（本包是**官方三件存储包的 fork**，不改 app.asar）。
 > 定位：**临时载体**——以上游 issue/PR 合并为目标；合并后删除本包与安装脚本，不保留两套实现。
 
@@ -15,9 +15,9 @@
 | 文件 | 上游 | 偏差 |
 |---|---|---|
 | lib/delta.js | 新增 | 编解码：mergeDelta / applyDelta / parseDocument / planJournalWrite（纯函数，可单测） |
-| lib/storage-json.js | @deepseek-ai/dsh-storage-json@0.2.2-rc.1 | 新增 descriptor.delta 开关：per-record 文档变成 JSONL journal（基线行 + 增量行），读时折叠；追加/折叠策略按行数与字节；旧整文档照读 |
-| lib/storage-domain.js | @deepseek-ai/dsh-storage-domain@0.2.2-rc.1 | KvTable.put/update 把「上一版权威值」作为第 4 个参数传给 backend（增量 diff 的基准，必须权威，不能猜）；defineDomain/descriptorOf 透传 delta 旋钮 |
-| lib/session-projection-cache.js | @deepseek-ai/dsh-session-projection-cache@0.2.2-rc.1 | 域版本 7 -> 8（compatibleVersions 保留 3..7），delta: true；逻辑记录与所有读面不变 |
+| lib/storage-json.js | @deepseek-ai/dsh-storage-json@0.2.2-rc.3 | 新增 descriptor.delta 开关：per-record 文档变成 JSONL journal（基线行 + 增量行），读时折叠；追加/折叠策略按行数与字节；旧整文档照读 |
+| lib/storage-domain.js | @deepseek-ai/dsh-storage-domain@0.2.2-rc.3 | KvTable.put/update 把「上一版权威值」作为第 4 个参数传给 backend（增量 diff 的基准，必须权威，不能猜）；defineDomain/descriptorOf 透传 delta 旋钮 |
+| lib/session-projection-cache.js | @deepseek-ai/dsh-session-projection-cache@0.2.2-rc.3 | 域版本 7 -> 8（compatibleVersions 保留 3..7），delta: true；逻辑记录与所有读面不变 |
 
 ## 3. 存储格式（schema v8）
 
@@ -52,6 +52,6 @@ HMR 会监听 profile patch 并重组（约 3 秒），**不需要重启**。不
 
 - 撤装后旧代码读 journal 文件会失败 -> 视为缺失记录 -> 冷读重建（派生数据，不丢用户数据）。
 - 终局：上游合并后本包与安装脚本一起删除，只留官方包。
-- 已知边界：1) fork 钉在 0.2.2-rc.1，DSH 升级后需重新对齐上游；2) 追加不是多进程安全（同一进程单写者，与上游一致）；
+- 已知边界：1) fork 钉在 0.2.2-rc.3（2026-11-16 对齐；核对过 rc.1 与 rc.3 的三个上游模块逐字节相同，故只需对版本声明重新钉，逻辑零改动；DSH 再升级后仍需重跑同一核对）；2) 追加不是多进程安全（同一进程单写者，与上游一致）；
   3) 折叠前文件短暂大于基线（上限 20 行 / 32KB 增量），读路径折叠成本仍在启动期。
 - 判据锚：同一长会话，每回合写字节 / 写次数 / 渲染进程 CPU·内存三项应显著下降；不降 = 方案不对，回滚重判。

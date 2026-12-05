@@ -1,13 +1,13 @@
 {
   "name": "@local/dsh-auto-approve",
-  "version": "0.1.2",
+  "version": "0.2.1",
   "private": true,
   "engines": {
     "node": ">=22.19.0",
     "dsh": ">=0.2.0 <0.3.0"
   },
   "type": "module",
-  "description": "Deterministic auto-approval layer for tool calls: JSON rules decide allow / ask / deny before dispatch, with built-in hard red lines and a reserved v2 classifier hook.",
+  "description": "Deterministic auto-approval layer for tool calls: JSON rules decide allow / ask / deny before dispatch, with built-in hard red lines, optional rule tiers/priorities, and rule drafts derived from tool approvals (human accepts before they take effect).",
   "exports": {
     ".": "./index.js",
     "./locale/*.json": "./locale/*.json",
@@ -15,6 +15,7 @@
   },
   "files": [
     "index.js",
+    "lib/*.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",

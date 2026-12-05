@@ -1,8 +1,8 @@
 // 安装/卸载台账（inventory）子系统：从 index.js 机械提取，逻辑零变化。
 // 循环 import 说明：本文件从 ../index.js 反向 import measureDir/detectLocks/readText。
-//   这三个都是 function 声明（ESM 提升），且只在工具运行时被调用、不在本模块求值时调用，
-//   故循环安全。未来若要消除循环，把这三者抽到 lib/fs-tools.js 即可。
+//   三者都是 function 声明（ESM 提升），只在工具运行时调用、不在本模块求值时调用，循环安全；要消除循环就抽到 lib/fs-tools.js。
 import { existsSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import path from 'node:path'
 import { atomicWriteText as atomicWriteStore } from '../../_lib/store.mjs'
 import { text, fmtSize, fmtCount, pad2 } from './format.js'

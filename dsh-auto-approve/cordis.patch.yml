@@ -8,6 +8,12 @@
         builtins: true
         # status 里保留多少条最近判断（1-200，默认 20）
         maxRecords: 20
+        # v0.2 批准 → 规则草稿：记录「批准一次」的窄规则候选，人工收下才生效
+        drafts:
+          enabled: true
+          max: 50
+          ttlDays: 30
+          maxTokens: 3
         # v2 预留：LLM 分类器默认关闭；本插件不实现网络调用、不读密钥
         llm:
           enabled: false

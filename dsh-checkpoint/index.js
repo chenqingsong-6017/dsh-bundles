@@ -28,10 +28,12 @@
  *     出来的路径可能漏抓。
  */
 
-import { promises as fsp, mkdirSync, existsSync, unlinkSync } from 'node:fs'
+import { promises as fsp, existsSync } from 'node:fs'
+import { probeStoreWritable } from './lib/probe.js'
 import path from 'node:path'
 import os from 'node:os'
 import { atomicWriteText, openStore } from '../_lib/store.mjs'
+import { captureBatchTargets, captureToolArgs, captureShellArgs } from './lib/capture-batch.js'
 
 export const name = 'dsh-checkpoint'
 export const inject = ['tools', 'fs']
@@ -41,6 +43,8 @@ const MAX_SNAPSHOTS = 200
 const TOTAL_BUDGET = 64 * 1024 * 1024 // 快照总量上限 64 MiB
 const DAY_MS = 24 * 60 * 60 * 1000
 const TARGET_TOOLS = new Set(['write', 'edit'])
+// 批量写通道：参数是 ops[]，且默认 dry-run，需要专门解析（见 captureFromBatchArgs）。
+const BATCH_TOOLS = new Set(['batch_write'])
 const SHELL_TOOLS = new Set(['pwsh', 'bash', 'sh', 'shell', 'terminal'])
 const DESTRUCTIVE =
   /\b(?:Remove-Item|del|erase|rmdir|rm|Move-Item|mv|ren|Rename-Item|Clear-Content|Set-Content|Add-Content|Out-File|truncate)\b|(?:^|[\s;&|])sed\s+(?:-\w+\s+)*-i\b|>>?\s*\S/i
@@ -54,23 +58,7 @@ function failure(code, message) {
   return error
 }
 
-/** status 用：storeDir 真能写吗（建目录 + 写探针再删；不碰快照存档） */
-function probeStoreWritable(dir) {
-  try {
-    mkdirSync(dir, { recursive: true })
-    const probe = path.join(dir, `.write-probe-${process.pid}-${Date.now()}`)
-    writeFileSync(probe, 'ok', 'utf8')
-    try {
-      unlinkSync(probe)
-    } catch {
-      // 探针删不掉不影响「可写」判定
-    }
-    return { ready: true, reason: '' }
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error)
-    return { ready: false, reason: `storeDir 不可写：${dir}（${message}）` }
-  }
-}
+// storeDir 写探针已拆到 lib/probe.js（2026-11-13：结构闸冻结，index.js 只许减不许增）
 
 /** 路径归一化：Windows 大小写不敏感，统一分隔符 */
 function normalizePath(value) {
@@ -323,6 +311,14 @@ export function apply(ctx, config) {
     return protectDirs.some((dir) => isInside(dir, normalized))
   }
 
+  /** 2026-11-16 质量闸：没传 confirm 时该不该拒。返回 null = 放行；字符串 = 拒绝原因。 */
+  function unconfirmedReason(osPath, confirmed, insideAllowedRestore) {
+    if (confirmed) return null
+    if (isProtected(osPath)) return '目标在受保护目录（protectDirs）里，回滚/删除需要显式传 confirm: true。'
+    if (!insideAllowedRestore(osPath)) return '目标不在工作区 / allowRestoreDirs 白名单内，回滚/删除需要显式传 confirm: true。'
+    return null
+  }
+
   // 采集排除（UX 优先）：受保护目录（含红线）+ 本插件自己的数据目录都不进账本。
   // 理由：用户不该因为"改插件源码"或"插件自己写数据"而看到一堆内部快照；
   // 红线内容更不该落进快照库（2026-11-03 审计 C1：`学习` 里的文件曾被抓进 snapshots.json）。
@@ -548,41 +544,6 @@ export function apply(ctx, config) {
     return typeof id === 'string' && id.trim() !== '' ? id.trim() : undefined
   }
 
-  async function captureFromToolArgs(exec) {
-    const args = exec?.arguments ?? {}
-    const raw = typeof args.file_path === 'string' ? args.file_path : typeof args.path === 'string' ? args.path : undefined
-    if (raw === undefined || raw.trim() === '') {
-      stats.skipped.noPath += 1
-      return
-    }
-    const cwd = await sessionCwd(exec)
-    let target
-    try {
-      target = await fs.resolve(raw, cwd === undefined ? {} : { cwd })
-    } catch (error) {
-      stats.skipped.missing += 1
-      return
-    }
-    await captureTarget(target, true, sessionIdOf(exec))
-  }
-
-  async function captureFromShell(exec) {
-    const args = exec?.arguments ?? {}
-    const command = typeof args.command === 'string' ? args.command : undefined
-    if (command === undefined || !DESTRUCTIVE.test(command)) return
-    stats.shellScanned += 1
-    const cwd = await sessionCwd(exec)
-    for (const candidate of commandCandidates(command)) {
-      let target
-      try {
-        target = await fs.resolve(candidate, cwd === undefined ? {} : { cwd })
-      } catch (error) {
-        continue
-      }
-      await captureTarget(target, false, sessionIdOf(exec))
-    }
-  }
-
   // ---------- 回滚 ----------
   function resolveRestorePolicy(exec) {
     if (!sandboxPolicy || typeof sandboxPolicy.resolve !== 'function') return undefined
@@ -619,9 +580,21 @@ export function apply(ctx, config) {
         const name = String(exec?.name ?? '')
         if (TARGET_TOOLS.has(name)) {
           stats.inspected += 1
-          await captureFromToolArgs(exec)
+          await captureToolArgs({ exec, resolve: fs.resolve, captureTarget, cwd: await sessionCwd(exec), owner: sessionIdOf(exec), stats })
+        } else if (BATCH_TOOLS.has(name)) {
+          stats.inspected += 1
+          await captureBatchTargets({ exec, resolve: fs.resolve, captureTarget, cwd: await sessionCwd(exec), owner: sessionIdOf(exec), stats })
         } else if (SHELL_TOOLS.has(name)) {
-          await captureFromShell(exec)
+          await captureShellArgs({
+            exec,
+            resolve: fs.resolve,
+            captureTarget,
+            cwd: await sessionCwd(exec),
+            owner: sessionIdOf(exec),
+            stats,
+            destructive: DESTRUCTIVE,
+            candidatesOf: commandCandidates,
+          })
         }
       } catch (error) {
         stats.lastSkip = error instanceof Error ? error.message : String(error)
@@ -831,6 +804,16 @@ export function apply(ctx, config) {
           // 严格匹配：歧义时 strictTargets 直接抛错并列候选，绝不逐个恢复
           targets = strictTargets(records, wanted)
           if (targets.length === 0) {
+            // 红线路径即使没有快照，也要按「红线」而不是「没找到」回答：
+            // 否则用户以为只是没匹配上，下次换个写法继续试。判定必须发生在"找不到"之前。
+            const wantedRedline = typeof wanted === 'string' && isRedline(normalizeGuardPath(wanted))
+            if (wantedRedline) {
+              return {
+                restored: [],
+                failed: [{ path: String(wanted), reason: '目标在红线目录（学习空间 / DSH 安装目录 / .dsh 凭据目录 / 系统目录），拒绝回滚或删除；传 confirm 也不放行。' }],
+                mark: '',
+              }
+            }
             throw failure('NOT_FOUND', `没有匹配到快照：${wanted}。先用 checkpoint_list 查看可回滚的目标。`)
           }
         }
@@ -861,21 +844,10 @@ export function apply(ctx, config) {
               })
               continue
             }
-            if (!confirmed) {
-              if (isProtected(osPath)) {
-                failed.push({
-                  path: record.path,
-                  reason: '目标在受保护目录（protectDirs）里，回滚/删除需要显式传 confirm: true。',
-                })
-                continue
-              }
-              if (!insideAllowedRestore(osPath)) {
-                failed.push({
-                  path: record.path,
-                  reason: '目标不在工作区 / allowRestoreDirs 白名单内，回滚/删除需要显式传 confirm: true。',
-                })
-                continue
-              }
+            const blocked = unconfirmedReason(osPath, confirmed, insideAllowedRestore)
+            if (blocked !== null) {
+              failed.push({ path: record.path, reason: blocked })
+              continue
             }
             if (record.created) {
               await deleteFile(target, policy)

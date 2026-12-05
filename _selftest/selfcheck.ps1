@@ -177,6 +177,34 @@ Check ($orderExit -eq 0) "装配顺序 checkpoint < hooks < auto-approve（$($or
 if ($orderExit -ne 0) { $orderOutput | ForEach-Object { Write-Host "    $_" -ForegroundColor Red } }
 
 Write-Host ""
+Write-Host "=== 6. 缺陷账（_selftest/DEFECTS.md） ==="
+# 起因：31 条已复现缺陷（_review-a 14 + _review-b 17）散在两份报告里，CHANGELOG 里查不到编号，
+# 「修了没有」无法回答。本层把账变成机器可查：高危且「待核」的条目必须清零或列进白名单。
+$defectsPath = Join-Path $root '_selftest\DEFECTS.md'
+Check (Test-Path $defectsPath) "DEFECTS.md 存在"
+if (Test-Path $defectsPath) {
+  $rows = @(Get-Content $defectsPath | Where-Object { $_ -match '^\|\s*[AB]\d{1,2}\s*\|' })
+  # 行数不是关键：关键是 ID 齐不齐（旧版只查 ≥31，靠重复行就能蒙过去）。
+  $seen = @{}
+  foreach ($r in $rows) { if ($r -match '^\|\s*([AB]\d{1,2})\s*\|') { $seen[$Matches[1]] = $true } }
+  $expected = @(1..14 | ForEach-Object { "A$_" }) + @(1..17 | ForEach-Object { 'B{0:d2}' -f $_ })
+  $missing = @($expected | Where-Object { -not $seen.ContainsKey($_) })
+  Check ($missing.Count -eq 0) "缺陷 ID 齐全（缺 $($missing.Count) 条：$($missing -join ',')）"
+
+  # 待核/未修白名单：清一条删一条。空数组 = 所有高危都必须有确定结论。
+  # 2026-11-14：旧版只匹配「待核」，导致标成 open 的高危条目完全不被检查（自己留的洞）。
+  $allowTodo = @()
+  $bad = @()
+  foreach ($r in $rows) {
+    if ($r -notmatch '^\|\s*([AB]\d{1,2})\s*\|') { continue }
+    $id = $Matches[1]
+    if (($r -match '高') -and (($r -match '待核') -or ($r -match 'open')) -and ($allowTodo -notcontains $id)) { $bad += $r }
+  }
+  Check ($bad.Count -eq 0) "高危无悬空结论（待核/open 例外 $($bad.Count) 条）"
+  if ($bad.Count -gt 0) { $bad | ForEach-Object { Write-Host "    $_" -ForegroundColor Red } }
+}
+
+Write-Host ""
 if ($failures.Count -eq 0) {
   Write-Host "全部通过：$checks 项检查" -ForegroundColor Green
   exit 0

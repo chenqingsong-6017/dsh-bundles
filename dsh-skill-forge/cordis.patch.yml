@@ -7,4 +7,4 @@
       # config:
       #   harvestDir: D:\AI\dsh-data\harvest
       #   storeDir: D:\AI\dsh-data\skill-forge
-      #   skillsRoot: C:\Users\someone\.dsh\skills
+      #   skillsRoot: C:\Users\<用户名>\.dsh\skills

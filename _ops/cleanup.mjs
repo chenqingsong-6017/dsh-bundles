@@ -19,7 +19,11 @@
  */
 import { existsSync, readdirSync, statSync, rmSync, lstatSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
+import os from 'node:os'
 import path from 'node:path'
+// DSH 家目录：优先环境变量，其次用户目录下的 .dsh（不再写死某个用户名）
+const DSH_HOME = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
+const PROFILE_DIR = process.env.DSH_PROFILE_DIR || path.join(DSH_HOME, 'profiles', 'desktop')
 
 const argv = process.argv.slice(2)
 const APPLY = argv.includes('--apply')
@@ -128,7 +132,7 @@ for (const ws of WORKSPACES) {
 }
 
 // ---- 规则 3：插件管理器日志（需三查：排查时是唯一证据）----
-const logRoot = 'C:\\Users\\someone\\.dsh\\profiles\\desktop\\.plugin-manager\\logs'
+const logRoot = path.join(PROFILE_DIR, '.plugin-manager', 'logs')
 if (existsSync(logRoot)) {
   // 2026-11-12 修口径：原先按目录名 sort() 取前 N 个，把今天的 operation-C1r3BO 误当「最老」（名字 C 排前），
   // 实际它 mtime 最新。改为按 mtime 降序，只保留最近 LOG_KEEP 个。
@@ -155,7 +159,7 @@ if (existsSync(memRoot)) {
 }
 
 // ---- 规则 5：profile 里的旧 .bak-*（需三查：配置回滚点）----
-const pd = 'C:\\Users\\someone\\.dsh\\profiles\\desktop'
+const pd = PROFILE_DIR
 if (existsSync(pd)) {
   const groups = new Map()
   for (const name of readdirSync(pd)) {
@@ -200,7 +204,7 @@ if (existsSync(tidyTools)) {
 }
 
 // ---- 规则 7：迁移/改造前留的整目录备份（需三查）----
-const dshHome = 'C:\\Users\\someone\\.dsh'
+const dshHome = DSH_HOME
 if (existsSync(dshHome)) {
   for (const name of readdirSync(dshHome)) {
     if (!name.includes('.bak')) continue

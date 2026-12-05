@@ -58,7 +58,7 @@ DSH bundle（Host 侧插件）：在 agent **写/改/删文件之前**把原内�
 
 ## 验证记录（2026-10-25，本机 desktop profile，v2）
 
-安装 → `application: applied`，插件行 `enabled + active`，`checkpoint_status` 显示存档路径 `D:\AI\dsh-data\checkpoint\snapshots.json`（旧路径 `C:\Users\someone\.dsh\dsh-checkpoint\snapshots.json` 已迁移并删除）。
+安装 → `application: applied`，插件行 `enabled + active`，`checkpoint_status` 显示存档路径 `D:\AI\dsh-data\checkpoint\snapshots.json`（旧路径 `<用户目录>\.dsh\dsh-checkpoint\snapshots.json` 已迁移并删除）。
 
 | 场景 | 结果 |
 |---|---|
@@ -103,6 +103,8 @@ DSH bundle（Host 侧插件）：在 agent **写/改/删文件之前**把原内�
 测试临时目录统一用 `D:\AI\dsh-data\_selftest-checkpoint-*`，跑完自动删除，不落 C 盘。
 
 **2026-11-01 接口契约补丁**：`checkpoint_status` 增 `ready` / `unavailableReason`（判据＝storeDir 真能写：建目录 + 写探针再删，不碰快照存档），schema `required` 含 `ready`，`ready: false` 时 render 首行「不可用：<原因>」；所有抛错带 `code`（MISSING_TARGET / NOT_FOUND / CONFIRM_REQUIRED / MISSING_FILTER / INVALID_ARGUMENT / SANDBOX_READ_ONLY / OUTSIDE_WORKSPACE），人话消息不变。实测：storeDir 指到不存在的盘 → `ready:false` + 「不可用：storeDir 不可写…」；正常目录 → `ready:true`；`node --check index.js` 通过、`node _selftest/tests/checkpoint.test.mjs` 21 项全过。
+
+**2026-11-13 修复（事故 [0011](../../../AI-date/dsh-date/dsh-创建/_research/postmortems/0011-diagnostic-instrument-lied.md)）**：`probeStoreWritable` 曾缺 `writeFileSync` 导入（2026-11-06 存储内核重构 `66680c0` 重写 import 时漏掉），又被 catch 统一包装成「storeDir 不可写」，导致 `ready` 恒 false 12 天而无人发现。现写探针拆到 `lib/probe.js`，且**只有真 IO errno（EACCES/EPERM/EROFS/ENOSPC/EBUSY/EISDIR）才判不可写，其余错误原样抛出**——诊断仪不许说谎；自测补 `assert.equal(capStatus.ready, true)`（现 34 项全过）。
 
 ## 安装 / 卸载
 

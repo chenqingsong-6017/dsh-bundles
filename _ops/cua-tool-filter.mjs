@@ -22,9 +22,10 @@
  *   什么时候用：DSH 升级或重装后、cua 工具数/声明异常时、临时放开/收回某个工具时；其余时间别动它。
  */
 import { existsSync, readFileSync, writeFileSync, copyFileSync, statSync } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 
-const PROFILE = process.env.DSH_PROFILE_DIR || 'C:\\Users\\someone\\.dsh\\profiles\\desktop'
+const PROFILE = process.env.DSH_PROFILE_DIR || path.join(os.homedir(), '.dsh', 'profiles', 'desktop')
 const TARGET = path.join(PROFILE, 'node_modules', '@deepseek-ai', 'dsh-experimental-computer-use-cua-driver-native', 'lib', 'index.js')
 const BACKUP = TARGET + '.bak-cua-lite'
 const MARK = 'LITE_ALLOW'

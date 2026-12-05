@@ -2462,4 +2462,30 @@ ok('v3.4 输出契约：每个工具的 required 字段都真的返回，且不�
   ok('v4.2.1 H1：storeDir 不存在能快速写入；不可写/父级不可用时快速报错（子进程 5s 内退出，无死循环）')
 }
 
+// ---- v4.17：相关层条数上限可配置（默认仍 2，不许悄悄变） ----
+{
+  const mkPack = () =>
+    [1, 2, 3, 4].map((i) => ({
+      id: 'mr' + i,
+      text: '记忆注入预算上限是 3200 字符，超了要降到索引层第 ' + i + ' 条',
+      kind: 'fact',
+    }))
+  const runWith = (maxRelevant) => {
+    const stats = {}
+    renderMemory(mkPack(), {
+      query: '记忆注入预算',
+      cwd: 'D:/t',
+      maxInjectChars: 3200,
+      stats,
+      ...(maxRelevant === undefined ? {} : { maxRelevant }),
+    })
+    return (stats.relevant || []).length
+  }
+  assert.equal(runWith(undefined), 2, '默认必须仍是 2 条（改默认要有数据支撑）')
+  assert.equal(runWith(1), 1, 'maxRelevant:1 应只给 1 条')
+  assert.equal(runWith(3), 3, 'maxRelevant:3 应给 3 条')
+  assert.equal(runWith(0), 2, '非法值（0）应回落默认')
+  ok('v4.17 maxRelevant：可配置、默认仍 2、非法值回落')
+}
+
 console.log(`memory: ${passed} 项通过`)

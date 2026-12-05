@@ -2,6 +2,19 @@
 
 本文件于 2026-10-31 按「改到谁补谁」的规则建立；当前版本为存量版本，本节为补记。
 
+## v1.1.0 — 2026-11-16
+
+### Changed（排序算法，取经 Aider repo map）
+- 文件排序从「符号跨文件被引用次数求和」换成**引用图 PageRank**（`lib/rank.js`，零依赖 power iteration，30–100 次迭代收敛）：referee→definer 边权重 = 标识符乘子 × √提及次数；自引用不计边（与旧口径扣 own 的语义一致）。
+- 保留 Aider 的三条标识符启发式（长命名/连字符/驼峰 ×10、下划线开头 ×0.1、同一名字定义者 >5 ×0.1）；不做个人化（无 chat 文件上下文）。
+- `repo_map.score` 口径改为「相对重要性 ×1e6 取整」；排序 tiebreak 仍是符号数 → 路径。
+- `index.js` 879 → 867 行（排序逻辑迁入 `lib/rank.js`）。
+
+### Verification
+- 新增 `_selftest/tests/repomap-rank.test.mjs` 7 组：链式引用下上游核心胜出、反证（旧口径先排 xx_top.js）、标识符乘子、PageRank 质量守恒、确定性、空输入、无符号输入。
+- 既有 `repomap.test.mjs` 17 组全过；插件门 51 个测试全绿。
+- 真机对比（dsh-创建 87 文件）：前 10 从「工具函数堆」换成「核心检查脚本堆」（8 个新面孔，如 code-quality-check / code-structure-check / config-consistency），更贴合「哪些文件是机制本体」。
+
 ## v1.0.4 — 2026-11-03
 
 ### Fixed（正确性，来源：`_reports/global-audit-memory-2026-11-03.md` M7）

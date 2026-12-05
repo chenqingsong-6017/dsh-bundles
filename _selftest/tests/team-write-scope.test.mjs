@@ -32,7 +32,12 @@ const SELFTEST = path.resolve(HERE, '..')
 const BUNDLES = path.resolve(SELFTEST, '..')
 const WORKSPACE = process.env.TEAM_DOC_SCAN_ROOT ?? 'D:\\AI-date\\dsh-date\\dsh-创建'
 const ASAR = process.env.DSH_ASAR ?? 'D:\\AI\\deepsek harness\\resources\\app.asar'
-const PKG = 'dsh/node_modules/@deepseek-ai/dsh-experimental-agent-team/lib/types'
+// 2026-11-16 rc.3 起，该模块从 experimental-agent-team 迁到正式的 dsh-agent-team（同名同义）；
+// 两个路径都试，谁存在用谁——升级不该让回归测试静默失效，也不该硬编码某版本的目录。
+const PKG_CANDIDATES = [
+  'dsh/node_modules/@deepseek-ai/dsh-agent-team/lib/types',
+  'dsh/node_modules/@deepseek-ai/dsh-experimental-agent-team/lib/types',
+]
 
 // error.js 的替身：官方 error.js 依赖 @deepseek-ai/dsh-llm，只存在于 app.asar 内。
 // 这里保持 HarnessError/TeamError 的形状（message + code），让官方 validation.js 原样可跑。
@@ -56,9 +61,15 @@ function materializeOfficial() {
   }
   const cli = path.join(BUNDLES, '_ops', 'asar.mjs')
   const dir = mkdtempSync(path.join(tmpdir(), 'dsh-team-write-scope-'))
-  const r = spawnSync(process.execPath, [cli, 'cat', PKG + '/validation.js'], { encoding: 'utf8' })
-  if (r.status !== 0) throw new Error('asar 抽取 validation.js 失败：' + (r.stderr || r.stdout))
-  writeFileSync(path.join(dir, 'validation.js'), r.stdout)
+  let src = null
+  const tried = []
+  for (const pkg of PKG_CANDIDATES) {
+    const r = spawnSync(process.execPath, [cli, 'cat', pkg + '/validation.js'], { encoding: 'utf8' })
+    tried.push(pkg + ' (exit ' + r.status + ')')
+    if (r.status === 0) { src = r.stdout; break }
+  }
+  if (src === null) throw new Error('asar 抽取 validation.js 失败，已试：' + tried.join('; '))
+  writeFileSync(path.join(dir, 'validation.js'), src)
   writeFileSync(path.join(dir, 'error.js'), ERROR_SHIM)
   process.on('exit', () => { try { rmSync(dir, { recursive: true, force: true }) } catch {} })
   return dir

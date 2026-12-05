@@ -55,6 +55,9 @@ export const DEFAULT_CONFIG = Object.freeze({
   skipWithSchedules: true,
   purgeOnExpiry: true,
   notify: true,
+  // 「未分组」会话的宽限期：超过即自动打归档标记（可逆，侧边栏不再显示），
+  // 之后走同一条 隔离 → 保留期 → 回收 的路。0 = 关闭这一路。
+  archiveUngroupedDays: 3,
 });
 
 function num(value, fallback, min, max) {
@@ -79,6 +82,7 @@ export function mergeConfig(raw) {
     skipWithSchedules: source.skipWithSchedules === undefined ? DEFAULT_CONFIG.skipWithSchedules : source.skipWithSchedules !== false,
     purgeOnExpiry: source.purgeOnExpiry === undefined ? DEFAULT_CONFIG.purgeOnExpiry : source.purgeOnExpiry !== false,
     notify: source.notify === undefined ? DEFAULT_CONFIG.notify : source.notify !== false,
+    archiveUngroupedDays: num(source.archiveUngroupedDays, DEFAULT_CONFIG.archiveUngroupedDays, 0, 3650),
   };
 }
 
@@ -311,6 +315,69 @@ async function holdCandidates(deps, config, now, entries, result) {
   }
 }
 
+/**
+ * Why one ungrouped candidate must wait; the empty string means "archive it".
+ * Nothing here ever deletes: the caller writes a reversible archive marker.
+ */
+async function ungroupedSkip(deps, config, now, item, result) {
+  if (result.archivedUngrouped.length >= config.maxPerRun) return 'run-cap';
+  if (!Array.isArray(item.logDirs) || item.logDirs.length === 0) return 'no-log';
+  if (item.resident === true) return 'resident';
+  const lastActivity = Number(item.lastActivity ?? 0);
+  if (!Number.isFinite(lastActivity) || lastActivity <= 0) return 'unknown-age';
+  if (now - lastActivity < config.archiveUngroupedDays * DAY) return 'within-grace';
+  let kinds;
+  try {
+    kinds = await deps.activityOf(item.id);
+  } catch {
+    // Without the activity waterfall this plugin cannot prove the Session is
+    // idle; hiding a running Session would be worse than leaving one visible.
+    return 'activity-unknown';
+  }
+  if (Array.isArray(kinds) && kinds.length > 0) return 'session-active';
+  return '';
+}
+
+/**
+ * The「未分组」pass. A Session no workspace accounts for is invisible to the
+ * archived-only sweep: deleting a workspace registration keeps its Session
+ * logs, and a headless run in an ad-hoc directory never gets an account, so
+ * those Sessions would sit in the sidebar's ungrouped bucket forever.
+ *
+ * Past the grace window they are ARCHIVED — a reversible registry marker that
+ * hides them from every grouping surface and puts them on the normal
+ * quarantine → retention → purge path. Activity is re-asked first.
+ */
+async function archiveUngrouped(deps, config, now, result) {
+  if (!(config.archiveUngroupedDays > 0)) return;
+  if (typeof deps.ungroupedView !== 'function' || typeof deps.archiveDetached !== 'function') return;
+  let view = [];
+  try {
+    view = await deps.ungroupedView();
+  } catch (error) {
+    result.errors.push({ stage: 'ungrouped-list', message: errorText(error) });
+    return;
+  }
+  result.ungroupedScanned = view.length;
+  for (const item of view) {
+    const skip = await ungroupedSkip(deps, config, now, item, result);
+    if (skip !== '') {
+      result.skipped.push({ id: item.id, reason: 'ungrouped-' + skip });
+      continue;
+    }
+    if (result.dryRun) {
+      result.archivedUngrouped.push({ sessionId: item.id, title: item.title ?? null, dryRun: true });
+      continue;
+    }
+    try {
+      await deps.archiveDetached(item.id);
+      result.archivedUngrouped.push({ sessionId: item.id, title: item.title ?? null });
+    } catch (error) {
+      result.errors.push({ id: item.id, stage: 'ungrouped-archive', message: errorText(error) });
+    }
+  }
+}
+
 function tallySkipped(list) {
   const counts = {};
   for (const item of list) {
@@ -327,6 +394,8 @@ function recordOf(result, now) {
     held: result.held.map((item) => ({ sessionId: item.sessionId, title: item.title ?? null, bytes: item.bytes })),
     purged: result.purged.map((item) => ({ entryId: item.entryId, sessionId: item.sessionId, bytes: item.bytes })),
     reconciled: result.reconciled,
+    archivedUngrouped: result.archivedUngrouped,
+    ungroupedScanned: result.ungroupedScanned ?? 0,
     scanned: result.scanned ?? 0,
     skipped: tallySkipped(result.skipped),
     errors: result.errors,
@@ -352,6 +421,8 @@ export async function runOnce(deps, options = {}) {
     held: [],
     purged: [],
     reconciled: [],
+    archivedUngrouped: [],
+    ungroupedScanned: 0,
     scanned: 0,
     skipped: [],
     errors: [],
@@ -360,7 +431,12 @@ export async function runOnce(deps, options = {}) {
   const { entries } = await listEntries(deps.home);
   if (result.dryRun !== true) await reconcile(deps, entries, result);
   await sweepExpired(deps, config, now, entries, result);
-  if (options.onlyExpired !== true) await holdCandidates(deps, config, now, entries, result);
+  if (options.onlyExpired !== true) {
+    await holdCandidates(deps, config, now, entries, result);
+    // Runs after the archived pass on purpose: a Session archived here waits
+    // one beat before it can be quarantined, so the marker is never a surprise.
+    await archiveUngrouped(deps, config, now, result);
+  }
   result.ok = result.errors.length === 0;
   if (result.dryRun) return result;
   await appendLog(deps.home, recordOf(result, now));
@@ -370,6 +446,8 @@ export async function runOnce(deps, options = {}) {
       held: result.held.length,
       purged: result.purged.length,
       reconciled: result.reconciled.length,
+      archivedUngrouped: result.archivedUngrouped.length,
+      ungroupedScanned: result.ungroupedScanned ?? 0,
       scanned: result.scanned ?? 0,
       skipped: result.skipped.length,
       errors: result.errors.length,
@@ -382,9 +460,10 @@ export async function runOnce(deps, options = {}) {
 
 function maybeNotify(deps, config, result) {
   if (config.notify !== true || typeof deps.notify !== 'function') return;
-  if (result.held.length === 0 && result.purged.length === 0) return;
+  if (result.held.length === 0 && result.purged.length === 0 && result.archivedUngrouped.length === 0) return;
   const megabytes = (result.bytes / (1024 * 1024)).toFixed(1);
   const parts = [];
+  if (result.archivedUngrouped.length > 0) parts.push(`归档未分组会话 ${result.archivedUngrouped.length} 条（可还原）`);
   if (result.held.length > 0) parts.push(`隔离 ${result.held.length} 条（${config.retainDays} 天内可还原）`);
   if (result.purged.length > 0) parts.push(`永久清除 ${result.purged.length} 条`);
   try {
@@ -413,6 +492,14 @@ export async function summary(deps) {
     restorePath: entryDir(deps.home, entry.entryId),
   }));
   const lastRunAt = Number(state.lastRunAt ?? 0) || null;
+  let ungroupedCount = null;
+  if (typeof deps.ungroupedView === 'function') {
+    try {
+      ungroupedCount = (await deps.ungroupedView()).length;
+    } catch {
+      ungroupedCount = null;
+    }
+  }
   return {
     ok: true,
     config,
@@ -420,6 +507,7 @@ export async function summary(deps) {
     lastRunAt,
     lastResult: state.lastResult ?? null,
     nextRunAt: lastRunAt ? lastRunAt + config.intervalHours * HOUR : null,
+    ungroupedCount,
     held,
     heldBytes: held.reduce((sum, item) => sum + item.bytes, 0),
     broken,

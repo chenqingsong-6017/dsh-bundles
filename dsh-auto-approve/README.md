@@ -1,4 +1,4 @@
-# dsh-auto-approve —— 分类器代审（v1：规则引擎）
+# dsh-auto-approve —— 分类器代审（v0.2：规则引擎 + 策略档位 + 批准→规则草稿）
 
 机器守住边界，人不必逐条点。
 
@@ -61,7 +61,7 @@ JSON 数组（也接受 `{"rules": [...]}` 形式），每条：
 ## 判定模型
 
 1. 收集命中：项目级规则 → 用户级规则 → 内置红线
-2. 取最严：**deny > ask > allow**；同级并列时项目级先行（顺序本身就是优先级）
+2. 取最严：**deny > ask > allow**；同级并列时按档位（`tier` 高者先）→ `priority`（高者先）→ 文件顺序（项目级先）
 3. 无命中：交回原链路，行为完全不变
 
 交给 tools/pre-execute 的结论：
@@ -97,7 +97,36 @@ JSON 数组（也接受 `{"rules": [...]}` 形式），每条：
 
 自己写在规则文件里的规则默认也是这个范围（见上面 `fields`）；要扫整段参数 JSON 得显式 `fields: ["*"]`。
 
-## 两个工具
+## 批准 → 规则草稿（v0.2 新增）
+
+批准的调用默认一次性。v0.2 只读观察会话事件（`tool/call` + `approval/asked` + `approval/decided`），把「人真的点了允许」的那一次调用参数拿来提炼**窄规则候选**：
+
+- 命令类工具（bash / pwsh / run_code …）→ 命令前缀（最多 `drafts.maxTokens` 个词；含管道/重定向/变量、单 token、「宽首词 + 开关」一律拒起草）
+- 写类工具（write / edit …）→ 精确路径（只放行同一路径，不做目录级放行）
+- 其它工具 → 不起草（如实返回「无法安全提炼」）
+
+草稿默认**不会生效**：`auto_approve_drafts` 列出，`auto_approve_accept` 收下才写进用户级规则文件（原子写 + 备份；坏 JSON 拒绝覆盖）。审批策略为 `never` 时没有人工批准，因此不会有草稿——这是预期行为。
+
+收下前有 **lint**（`drafts.js` 的 `lintDraft`，只判不写）：① **error**——草稿覆盖的调用会被内置红线或已有 deny 规则先拦下，收下也不生效，直接拒收；② **warning**——已有同规则（重复）或已有 allow 规则覆盖该调用（多余），照收但提示。lint 只做静态近似匹配，不替代真实策略求值，也绝不自动放行。
+
+## 档位 × 优先级（v0.2 新增）
+
+规则可选 `tier`（1–5，越大越优先）与 `priority`（同档内越大越优先）：
+
+    {
+      "name": "项目放行 pnpm test",
+      "tool": "^bash$",
+      "match": "^pnpm test",
+      "decision": "allow",
+      "tier": 3,
+      "priority": 10
+    }
+
+合成顺序：**严重度（deny > ask > allow）→ tier 高者 → priority 高者 → 文件顺序**（项目级先）。不写 `tier` 的旧规则按来源取默认档（项目 3 / 用户 2 / 内置 1），行为与 v0.1 一致。
+
+取经：gemini-cli 的 policy-engine 用「来源档位 × 数字优先级」合成规则（`packages/core/src/policy/policy-engine.ts`，⏰ 读过源码、本机未跑）。我们取「档位显式化」这一点，不搬它的五档与 TOML。
+
+## 四个工具（v0.2）
 
 ### auto_approve_check（干跑，调规则用）
 
@@ -115,7 +144,15 @@ JSON 数组（也接受 `{"rules": [...]}` 形式），每条：
 
 ### auto_approve_status（诊断）
 
-规则文件路径与是否读到、各层规则数、本次运行决策统计、最近 20 条判断（HH:MM:SS、工具、决策、规则、耗时 ms）、配置错误、v2 分类器是否启用。**内部计数只在这里出现**（plugin-ux R7）。
+规则文件路径与是否读到、各层规则数、本次运行决策统计、最近 20 条判断（HH:MM:SS、工具、决策、规则、耗时 ms）、待收草稿数、配置错误、v2 分类器是否启用。**内部计数只在这里出现**（plugin-ux R7）。
+
+### auto_approve_drafts（列 / 丢弃草稿）
+
+参数：`{ action?: "list" | "dismiss", id? }`。`list` 只读；`dismiss` 丢掉一条候选，不写规则文件。每条草稿带 `issues`（`level` = error / warning + 人话说明），含义见上节 lint。
+
+### auto_approve_accept（收下草稿）
+
+参数：`{ id, dryRun? }`。把草稿写成用户级规则文件里的一条规则；`dryRun: true` 只预演不落盘。坏 JSON 拒绝覆盖，写前留 `.bak-<时间>` 备份。带 error 的草稿会被**拒收**并返回 `issues`；只有 warning 的照收，`issues` 一并回传。
 
 ## 配置项（cordis.patch.yml）
 
@@ -126,6 +163,11 @@ JSON 数组（也接受 `{"rules": [...]}` 形式），每条：
             enabled: true          # 总开关
             builtins: true         # 内置红线
             maxRecords: 20         # status 显示多少条最近判断（1-200）
+            drafts:
+              enabled: true        # 批准 → 规则草稿（只记录候选，不自动放行）
+              max: 50              # 最多留多少条草稿
+              ttlDays: 30          # 草稿保留天数
+              maxTokens: 3         # 命令前缀最多取几个词
             llm:
               enabled: false       # v2 预留，默认关
               timeoutMs: 1200
@@ -219,12 +261,21 @@ JSON 数组（也接受 `{"rules": [...]}` 形式），每条：
 - **监听顺序依赖插件加载顺序**：若别的插件在本插件之前就返回 ask/deny，本插件拿不到这次调用。所以「本插件判 allow 却仍被拦」是可能的；反方向不会（本插件只收紧）。
 - **只有正则，没有语义**：命令拆分、编码绕过（cer""tutil、base64）、多步攻击链拦不住——这是 dsh-hooks 与静态黑名单共同的已知缺口，也是 v2 存在的理由。
 - **不落盘、不联网**：最近判断记录只在内存里（最多 200 条，status 默认显示 20 条），重启即清空。
+- **草稿只是候选**：不自动接受、不自动放行；`auto_approve_accept` 是唯一入口。
+- **观察依赖会话事件**：`approval/asked` / `approval/decided` 不在会话日志里（或字段变了）时不起草，`auto_approve_status.draftCount` 会一直是 0。
+- **只做两类窄规则**：命令前缀与精确路径；其它工具宁可不起草，也不做「工具名整类放行」。
 
 ## 文件清单
 
     package.json        # type: module、engines node>=22.19、exports 含 . / ./locale/*.json / ./icon、dsh.bundle.patch
     cordis.patch.yml    # insert 到 auto-approve，config 见上
-    index.js            # export function apply(ctx, config)；导出纯函数给测试
+    index.js            # 只装配：配置 / 缓存 / pre-execute / 观察器 / 工具接线；导出纯函数给旧测试
+    lib/rules.js        # 规则路径 / 解析 / 匹配 / 标签
+    lib/builtins.js     # 7 条内置红线
+    lib/policy.js       # 判定合成 + 档位 / 优先级 + 配置归一
+    lib/drafts.js       # 草稿派生 / 自检 / 落盘 / 规则追加
+    lib/observer.js     # 只读观察会话事件（tool/call + approval/*）
+    lib/tools.js        # 四个工具的 schema 与 render
     locale/zh.json      # meta.title / meta.description
     locale/en.json
     icon.svg

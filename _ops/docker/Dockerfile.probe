@@ -1,0 +1,31 @@
+# 只读探针镜像：验证 @deepseek-ai/dsh 能否在 Linux 容器里启动。
+#
+# 设计意图：**构建期即验证**。如果 npm 装不上、原生模块缺 prebuild、
+# 或 CLI 起不来，`docker build` 会直接失败——这就是我们要的红灯。
+# 不在运行期才发现，是因为运行期失败容易被误读成"环境问题"。
+
+FROM node:24-bookworm-slim
+
+# dsh 的依赖里有原生模块（dsh-pty / dsh-pwsh-sandbox / node-addon-require-builtin），
+# 没有 prebuild 时需要编译链。git 是部分包的 postinstall 需要。
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      python3 make g++ ca-certificates git procps \
+    && rm -rf /var/lib/apt/lists/*
+
+# 默认钉到 npm latest；桌面版是 0.2.2-rc.3，要逐版对比时改这个 ARG。
+ARG DSH_VERSION=0.2.2-rc.5
+RUN npm install -g @deepseek-ai/dsh@${DSH_VERSION}
+
+# ---- 验证闸：这一行就是判据 ----
+# 通过 = 该版本在本镜像里能起 CLI；失败 = 这条路线只能退回"纯文件级隔离"。
+RUN dsh --version
+
+# 独立 DSH_HOME，绝不触碰宿主的 ~/.dsh
+ENV DSH_HOME=/dsh-home
+RUN mkdir -p /dsh-home /work
+WORKDIR /work
+
+LABEL purpose="dsh-linux-probe" \
+      verdict="build 成功即证明 dsh CLI 可在 Linux 容器启动"
+
+CMD ["dsh", "--version"]

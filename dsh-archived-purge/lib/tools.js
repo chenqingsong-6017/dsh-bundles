@@ -79,6 +79,13 @@ function renderStatus(value) {
   const lines = [head];
   if (value?.lastRunAt) lines.push(`上次运行 ${clock(value.lastRunAt)}，下次约 ${clock(value.nextRunAt)}`);
   else lines.push('还没跑过第一轮（挂载后 90 秒首跑）');
+  if (typeof value?.ungroupedCount === 'number') {
+    const grace = config.archiveUngroupedDays ?? 0;
+    lines.push(grace > 0
+      ? `侧边栏「未分组」会话 ${value.ungroupedCount} 条：超 ${grace} 天未动自动归档（可还原，之后走隔离/保留期）`
+      : `侧边栏「未分组」会话 ${value.ungroupedCount} 条（自动归档已关：archiveUngroupedDays=0）`);
+  }
+  if (Number(value?.lastResult?.archivedUngrouped ?? 0) > 0) lines.push(`上次运行归档了 ${value.lastResult.archivedUngrouped} 条未分组会话`);
   lines.push(...heldLines(value, Array.isArray(value?.held) ? value.held : []));
   if (value?.plan) lines.push(...planLines(value.plan));
   return [text(lines.join('\n'))];
@@ -100,6 +107,8 @@ const STATUS_SCHEMA = {
     config: { type: 'object' },
     lastRunAt: { oneOf: [{ type: 'number' }, { type: 'null' }] },
     nextRunAt: { oneOf: [{ type: 'number' }, { type: 'null' }] },
+    ungroupedCount: { oneOf: [{ type: 'number' }, { type: 'null' }] },
+    lastResult: { oneOf: [{ type: 'object' }, { type: 'null' }] },
     heldBytes: { type: 'number' },
     held: { type: 'array', items: { type: 'object' } },
     plan: { oneOf: [{ type: 'object' }, { type: 'null' }] },
@@ -123,6 +132,8 @@ function statusTool(deps) {
         config: base.config,
         lastRunAt: base.lastRunAt,
         nextRunAt: base.nextRunAt,
+        ungroupedCount: base.ungroupedCount ?? null,
+        lastResult: base.lastResult ?? null,
         heldBytes: base.heldBytes,
         held: base.held.map((entry) => ({
           ...entry,

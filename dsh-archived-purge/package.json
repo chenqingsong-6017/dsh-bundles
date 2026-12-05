@@ -1,6 +1,6 @@
 {
   "name": "dsh-archived-purge",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "type": "module",
   "description": "Archived DeepSeek Harness sessions: automatic, reversible cleanup. Idle archived Sessions move into a quarantine (log, projection cache, produced files) after a grace window, stay restorable for a retention period, then are removed for good. Status, restore and one-off runs are reachable from chat tools as well as the settings page.",
   "keywords": [

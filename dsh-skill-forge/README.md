@@ -38,7 +38,7 @@ dsh-harvest 负责第一段（会话 → 事实候选），它明确把「流程
 
 - 候选：D:/AI/dsh-data/skill-forge/candidates.jsonl（id / name / description / whenToUse / steps / pitfalls / evidence / confidence / status）
 - 原料：D:/AI/dsh-data/harvest/candidates.jsonl（由 dsh-harvest 产出）
-- 技能：C:/Users/someone/.dsh/skills/<name>/SKILL.md
+- 技能：`<用户目录>/.dsh/skills/<name>/SKILL.md`
 
 ## 验收（真机，2026-11-10）
 

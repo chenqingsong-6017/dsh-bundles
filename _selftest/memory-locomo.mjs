@@ -9,7 +9,8 @@
  *
  * 用法：node _selftest/memory-locomo.mjs [--data <locomo10.json>] [--k 5] [--compare]
  */
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { scoreEntries } from '../dsh-memory/index.js'
 
 const argv = process.argv.slice(2)
@@ -70,6 +71,7 @@ const systems = COMPARE
   ? [['dsh-memory', (es, q) => scoreEntries(es, q)], ['raw-bm25', (es, q) => rawBm25(es, q)]]
   : [['dsh-memory', (es, q) => scoreEntries(es, q)]]
 
+const summary = []
 for (const [label, ranker] of systems) {
   const stats = new Map()
   let total = 0, hit1 = 0, hitK = 0, rr = 0
@@ -102,5 +104,35 @@ for (const [label, ranker] of systems) {
   for (const [c, s] of [...stats.entries()].sort((a, b) => Number(a[0]) - Number(b[0]))) {
     console.log('  cat' + c + ' ' + (CATEGORY[c] || '?').padEnd(12) + ' n=' + String(s.n).padStart(3) + '  @1 ' + pct(s.h1, s.n).padStart(6) + '  @' + K + ' ' + pct(s.hk, s.n).padStart(6))
   }
+  summary.push({
+    label,
+    samples: samples.length,
+    scored: total,
+    k: K,
+    recallAt1: total === 0 ? null : hit1 / total,
+    recallAtK: total === 0 ? null : hitK / total,
+    mrr: total === 0 ? null : rr / total,
+    byCategory: Object.fromEntries(
+      [...stats.entries()].map(([c, s]) => [CATEGORY[c] || String(c), {
+        n: s.n,
+        recallAt1: s.n === 0 ? null : s.h1 / s.n,
+        recallAtK: s.n === 0 ? null : s.hk / s.n,
+      }]),
+    ),
+  })
   console.log('')
 }
+
+// 落盘：外部基准必须留账。否则改完 gate，没人知道 LoCoMo 是涨了还是掉了。
+// 只测检索层 evidence 命中率，不调模型；口径与 MemOS / mem0 / Zep 的端到端 F1 不同，**不可直接横向比**。
+const outPath = join(dirname(DATA), 'report-' + new Date().toISOString().slice(0, 10) + '.json')
+mkdirSync(dirname(outPath), { recursive: true })
+writeFileSync(outPath, JSON.stringify({
+  generatedAt: new Date().toISOString(),
+  data: DATA,
+  k: K,
+  metric: 'retrieval-evidence-hit',
+  note: '仅检索层命中率，非端到端 F1/LLM-judge，不可与 MemOS/mem0/Zep 分数直接比较',
+  systems: summary,
+}, null, 2))
+console.log('报告已写入 ' + outPath)

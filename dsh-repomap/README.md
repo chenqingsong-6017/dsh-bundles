@@ -8,7 +8,7 @@ DSH bundle（Host 侧插件）：给任意工作区生成"按引用热度排序�
 
 **本插件怎么"取长补短"**：
 - DSH 插件是纯 JS、无常驻构建，塞 tree-sitter + 预编译 wasm 代价太大 → 用**按语言的正则抽取**代替 AST。精度不如 tree-sitter，但零依赖、启动快，覆盖 JS/TS/Python/Go/Rust/JVM/C 系/Ruby/PHP。
-- 排序不做完整 PageRank，用"符号跨文件被引用次数"加权（Aider 图排序的廉价近似）。
+- 排序做**引用图 PageRank**（2026-11-16 取经 Aider 后落地，`lib/rank.js`，零依赖 power iteration）：referee→definer 边权重 = 标识符乘子 × √提及次数，按「被重要文件引用」分高下，而不是简单数引用次数。
 - **按需调用，不注入每轮提示**：地图很吃 token，让 agent 需要时自己调。
 - 预算单位用**字符**（`maxChars`）而不是 token：DSH 没有统一 tokenizer，字符稳定可验。
 
@@ -19,7 +19,7 @@ DSH bundle（Host 侧插件）：给任意工作区生成"按引用热度排序�
 
 | 工具 | 作用 |
 |---|---|
-| `repo_map` | 按热度排序的文件地图，带每文件顶层符号，受 `maxChars` 预算约束（默认 8000）。输出只给人看的顺序与符号，**不暴露内部评分**（评分仍在返回数据里供程序使用） |
+| `repo_map` | 按引用图 PageRank 排序的文件地图，带每文件顶层符号，受 `maxChars` 预算约束（默认 8000）。输出只给人看的顺序与符号，**不暴露内部评分**（评分仍在返回数据里供程序使用） |
 | `repo_outline` | 单文件符号纲要（行号 + 种类），替代"为了看结构读整个文件" |
 | `repo_find_symbol` | 全库找某符号的定义位置（文件:行） |
 | `repo_status` | 只读诊断：扫描根是否存在 / 是目录 / 可读（真做一次 `readdir`）、识别到的源文件数、扫描缓存与预算。`ready:false` 时给 `unavailableReason` + `code` |

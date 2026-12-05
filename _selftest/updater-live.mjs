@@ -65,7 +65,7 @@ let out = await call('updater_source', {
   action: 'add',
   name: 'eva-theme',
   repo: 'https://github.com/seaison/dsh-plugin-eva-theme.git',
-  localDir: 'D:\\AI\\dsh-bundles\\dsh-plugin-eva-theme',
+  localDir: 'D:\\AI\\dsh-bundles\\_archive\\dsh-plugin-eva-theme',
   bundleName: 'dsh-plugin-eva-theme',
 })
 console.log(out.rendered[0]?.text ?? JSON.stringify(out.value))

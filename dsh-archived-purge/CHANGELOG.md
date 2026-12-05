@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.3.0 (2026-11-13)
+
+- **「未分组」会话接进生命周期（补上缺口：宿主删工作区只删登记、headless 临时会话不记账，两类都会永远挂在侧边栏「未分组」）**：每轮扫描「有日志、无任何工作区记账、也不在归档集合」的会话；超过 `archiveUngroupedDays`（默认 3 天，0 关闭）没动且没有工作在跑 → **自动写归档标记**（可逆，所有分组视图隐藏），随后走同一条 隔离 → 保留期 → 回收。只加标记、不删东西；`archived_purge_status` 报当前未分组条数、宽限期与上轮归档数；自动结果与通知都带这一项。
+- 依据：宿主 `@deepseek-ai/dsh-workspace` 的 `delete()` 注释与实现「Delete one workspace registration while retaining its directory and every session log」；客户端 `groupByWorkspace` 把不在任何 `sessionIds` 里的会话归入 stray → `group.ungrouped`「未分组」。
+- 测试：新增 5 条（超宽限归档 / 新会话与运行中不动 / 0 关闭 / dry-run 不写标记 / status 报数）；插件测试 75 → **80**。
+
 ## 2.2.0 (2026-11-13)
 
 - **设置页新增自动清理卡片**（清掉欠账 #13）：状态与节拍、上次/下次运行、隔离区清单（标题、体积、剩余天数）、逐条「还原」、「立即检查」只预演。

@@ -51,12 +51,17 @@ function row(id, logDirs, overrides = {}) {
 
 async function fixture(rows, options = {}) {
   const home = options.home ?? (await makeHome());
-  const calls = { discarded: [], activities: [] };
+  const calls = { discarded: [], activities: [], archived: [] };
   const deps = {
     home,
     logger: { info() {}, warn() {} },
     notify: options.notify,
     archivedView: async () => rows,
+    ungroupedView: options.ungrouped ? async () => options.ungrouped : undefined,
+    archiveDetached: async (id) => {
+      calls.archived.push(id);
+      return true;
+    },
     activityOf: async (id) => {
       calls.activities.push(id);
       if (options.activityThrows) throw new Error('waterfall unavailable');
@@ -286,4 +291,63 @@ test('purgeOnExpiry:false holds past the retention window instead of deleting', 
   const result = await runOnce(deps, { onlyExpired: true, force: true });
   assert.equal(result.purged.length, 0);
   assert.equal((await listEntries(home)).entries.length, 1);
+});
+
+test('an idle ungrouped Session past its grace is archived (a reversible marker), never deleted', async () => {
+  const home = await makeHome();
+  await writeConfig(home, { archiveUngroupedDays: 3 });
+  const logDir = await makeSessionLog(home, 'sess-stray');
+  const stray = row('sess-stray', [logDir], { workspaceId: null, workspaceTitle: '', lastActivity: Date.now() - 5 * DAY });
+  const { deps, calls } = await fixture([], { home, ungrouped: [stray] });
+  const result = await runOnce(deps, { force: true });
+  assert.deepEqual(calls.archived, ['sess-stray']);
+  assert.equal(result.archivedUngrouped.length, 1);
+  assert.ok((await fsp.stat(logDir)).isDirectory());
+});
+
+test('the ungrouped pass leaves a recent Session and a running Session alone', async () => {
+  const home = await makeHome();
+  await writeConfig(home, { archiveUngroupedDays: 3 });
+  const freshLog = await makeSessionLog(home, 'sess-fresh');
+  const busyLog = await makeSessionLog(home, 'sess-busy');
+  const fresh = row('sess-fresh', [freshLog], { workspaceId: null, lastActivity: Date.now() - DAY });
+  const busy = row('sess-busy', [busyLog], { workspaceId: null, lastActivity: Date.now() - 9 * DAY });
+  const { deps, calls } = await fixture([], { home, ungrouped: [fresh, busy], activity: ['turn'] });
+  const result = await runOnce(deps, { force: true });
+  assert.deepEqual(calls.archived, []);
+  const reasons = result.skipped.map((item) => item.reason);
+  assert.ok(reasons.includes('ungrouped-within-grace'));
+  assert.ok(reasons.includes('ungrouped-session-active'));
+});
+
+test('archiveUngroupedDays:0 turns the ungrouped pass off', async () => {
+  const home = await makeHome();
+  await writeConfig(home, { archiveUngroupedDays: 0 });
+  const logDir = await makeSessionLog(home, 'sess-off-stray');
+  const stray = row('sess-off-stray', [logDir], { workspaceId: null, lastActivity: Date.now() - 30 * DAY });
+  const { deps, calls } = await fixture([], { home, ungrouped: [stray] });
+  const result = await runOnce(deps, { force: true });
+  assert.deepEqual(calls.archived, []);
+  assert.equal(result.archivedUngrouped.length, 0);
+  assert.equal(result.ungroupedScanned, 0);
+});
+
+test('a dry-run reports the ungrouped archive decision without writing the marker', async () => {
+  const home = await makeHome();
+  const logDir = await makeSessionLog(home, 'sess-stray-dry');
+  const stray = row('sess-stray-dry', [logDir], { workspaceId: null, lastActivity: Date.now() - 5 * DAY });
+  const { deps, calls } = await fixture([], { home, ungrouped: [stray] });
+  const result = await runOnce(deps, { dryRun: true });
+  assert.equal(result.archivedUngrouped.length, 1);
+  assert.equal(result.archivedUngrouped[0].dryRun, true);
+  assert.deepEqual(calls.archived, []);
+});
+
+test('summary reports the live ungrouped count for the status tool', async () => {
+  const home = await makeHome();
+  const logDir = await makeSessionLog(home, 'sess-count');
+  const stray = row('sess-count', [logDir], { workspaceId: null });
+  const { deps } = await fixture([], { home, ungrouped: [stray] });
+  const status = await summary(deps);
+  assert.equal(status.ungroupedCount, 1);
 });

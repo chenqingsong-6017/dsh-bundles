@@ -5,7 +5,7 @@
  * v3 相对 v2 的改动（根因见 D:/AI/dsh-data/tmp/guard-fix/README.md）：
  *   1) 「删除整个用户目录」：原正则末尾 `\s*(|$)` 里的 `(|$)` 是空分支，永远成立，
  *      于是整条规则退化成「Remove-Item … C:\Users\<任意一段>」就命中——
- *      12:49:57 那条只是删 C:\Users\someone\AppData\Local\Temp\dsh-baselines-stub.mjs，被误判。
+ *      12:49:57 那条只是删 C:\Users\<用户名>\AppData\Local\Temp\dsh-baselines-stub.mjs，被误判。
  *      改成 `\s*(?:$|[;|&])` 后，只有目标**就是**用户目录本身才命中。
  *   2) 同款 `(|$)` 缺陷在「del /s 递归删除整个盘符」里也有，一并改掉。
  *   3) 为了不丢检出力，新增「删除用户目录全部内容」（C:\Users\x\*）规则——

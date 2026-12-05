@@ -9,10 +9,12 @@
  *      下游 deny 不被放松、坏配置 fail-safe、两个工具的人话输出
  */
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { makeMockContext, runSmoke } from '../plugin-smoke.mjs'
+import * as drafts from '../../dsh-auto-approve/lib/drafts.js'
+import * as observerMod from '../../dsh-auto-approve/lib/observer.js'
 
 let passed = 0
 const ok = (label, extra = '') => {
@@ -463,4 +465,176 @@ const mod = await import('../../dsh-auto-approve/index.js')
   rmSync(cwd, { recursive: true, force: true })
 }
 
+
+// ---- 10) v0.2 档位 × 优先级（取经 gemini-cli policy-engine：谁定的规则赢要一眼可查）----
+{
+  const project = mod.parseRulesConfig(JSON.stringify([
+    { name: '项目放行', tool: '^bash$', match: 'npm ci', decision: 'allow', tier: 2 },
+    { name: '项目优先高', tool: '^bash$', match: 'pnpm lint', decision: 'allow', tier: 2, priority: 9 },
+  ]), 'project')
+  const user = mod.parseRulesConfig(JSON.stringify([
+    { name: '用户放行高档', tool: '^bash$', match: 'npm ci', decision: 'allow', tier: 4 },
+    { name: '用户优先低', tool: '^bash$', match: 'pnpm lint', decision: 'allow', tier: 2, priority: 1 },
+  ]), 'user')
+  const layered = mod.decideCall({ toolName: 'bash', args: { command: 'npm ci' }, projectRules: project.rules, userRules: user.rules })
+  assert.equal(layered.rule.name, '用户放行高档', '同 severity 时档位高者胜（不靠文件顺序）')
+  const byPriority = mod.decideCall({ toolName: 'bash', args: { command: 'pnpm lint' }, projectRules: project.rules, userRules: user.rules })
+  assert.equal(byPriority.rule.name, '项目优先高', '同档位时 priority 高者胜')
+  const legacyProject = mod.parseRulesConfig(JSON.stringify([{ name: '项目旧规则', tool: '^bash$', decision: 'allow' }]), 'project')
+  const legacyUser = mod.parseRulesConfig(JSON.stringify([{ name: '用户旧规则', tool: '^bash$', decision: 'allow' }]), 'user')
+  const legacy = mod.decideCall({ toolName: 'bash', args: { command: 'echo hi' }, projectRules: legacyProject.rules, userRules: legacyUser.rules })
+  assert.equal(legacy.rule.name, '项目旧规则', '不写 tier 的旧规则保持「项目级先行」')
+  const severe = mod.decideCall({
+    toolName: 'bash',
+    args: { command: 'pnpm lint' },
+    projectRules: project.rules,
+    userRules: mod.parseRulesConfig(JSON.stringify([{ name: '用户拒绝', tool: '^bash$', match: 'pnpm lint', decision: 'deny', tier: 5 }]), 'user').rules,
+  })
+  assert.equal(severe.decision, 'deny', '严重度优先于档位：deny 永远压 allow')
+  ok('v0.2 档位×优先级：严重度 > 档位 > priority > 文件顺序')
+}
+
+// ---- 11) 批准 → 规则草稿：派生与自检（纯函数）----
+{
+  const safe = drafts.deriveDraft({ toolName: 'bash', args: { command: 'pnpm test --watch' } })
+  assert.ok(safe.draft !== undefined, '安全命令应产出草稿')
+  assert.ok(safe.draft.match.startsWith('^pnpm test --watch'), '草稿按命令前缀锚定')
+  assert.equal(drafts.validateDraft(safe.draft), '', '草稿自检应通过')
+  const piped = drafts.deriveDraft({ toolName: 'bash', args: { command: 'pnpm test ' + '&&' + ' echo done' } })
+  assert.match(piped.skipped, /管道|重定向|变量/, '含管道/变量不做前缀放行')
+  const single = drafts.deriveDraft({ toolName: 'bash', args: { command: 'pnpm' } })
+  assert.match(single.skipped, /一个词/, '单 token 太宽，拒绝起草')
+  const flagOnly = drafts.deriveDraft({ toolName: 'bash', args: { command: 'node -e "1"' } })
+  assert.match(flagOnly.skipped, /开关/, '首词太宽 + 第二个是开关，拒绝起草')
+  const pathDraft = drafts.deriveDraft({ toolName: 'write', args: { file_path: 'D:\\proj\\a.txt' } })
+  assert.ok(pathDraft.draft !== undefined, '路径工具应产出精确路径草稿')
+  assert.ok(pathDraft.draft.match.endsWith('a\\.txt$'), '路径草稿锚定结尾（只放行同一路径）')
+  const unknown = drafts.deriveDraft({ toolName: 'read', args: { file_path: 'a.txt' } })
+  assert.match(unknown.skipped, /无法安全提炼/, '只支持命令前缀与精确路径')
+  assert.match(drafts.validateDraft({ decision: 'allow', tool: '^bash$', match: '^' }), /空串/, '能匹配空串的草稿必须拒')
+  const once = drafts.addDraft(drafts.emptyStore(), { draft: safe.draft })
+  const twice = drafts.addDraft(once.store, { draft: safe.draft })
+  assert.equal(once.added, true)
+  assert.equal(twice.added, false, '同签名草稿去重')
+  const old = drafts.addDraft(drafts.emptyStore(), { draft: safe.draft }).store
+  old.drafts[0].createdAt = Date.now() - 40 * 86400000
+  assert.equal(drafts.pruneDrafts(old, 30).drafts.length, 0, '过期草稿被清掉')
+  ok('草稿派生：前缀 / 精确路径 / 拒绝宽规则 / 去重 / 过期清理')
+}
+
+// ---- 12) 收下草稿：追加规则文件（原子写 + 备份 + 坏文件不覆盖）----
+{
+  const dir = mkdtempSync(path.join(tmpdir(), 'auto-approve-drafts-'))
+  const file = path.join(dir, 'auto-approve.json')
+  try {
+    const first = drafts.appendRuleToFile(file, { name: '批准过：pnpm test', tool: '^bash$', match: '^pnpm test', decision: 'allow' })
+    assert.equal(first.ok, true)
+    assert.equal(first.rules, 1)
+    const second = drafts.appendRuleToFile(file, { name: '批准过：npm ci', tool: '^bash$', match: '^npm ci', decision: 'allow' })
+    assert.equal(second.rules, 2)
+    assert.ok(existsSync(second.backup), '写前必须留备份')
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).length, 2, '两次追加都落盘')
+    writeFileSync(file, '{ 坏 JSON', 'utf8')
+    const refused = drafts.appendRuleToFile(file, { name: 'x', tool: '^bash$', match: '^x', decision: 'allow' })
+    assert.match(refused.error, /不是合法 JSON/, '坏文件拒绝写入，绝不覆盖')
+    assert.equal(readFileSync(file, 'utf8'), '{ 坏 JSON', '文件保持原样')
+    const shaped = path.join(dir, 'shaped.json')
+    writeFileSync(shaped, JSON.stringify({ rules: [] }), 'utf8')
+    drafts.appendRuleToFile(shaped, { name: '保留形状', tool: '^bash$', match: '^y', decision: 'allow' })
+    assert.ok(Array.isArray(JSON.parse(readFileSync(shaped, 'utf8')).rules), '{rules:[]} 形状要保留')
+    ok('收下草稿：追加 / 备份 / 坏文件拒写 / 形状保留')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+// ---- 13) 观察器：只有「允许一次」且能对上 callId 才算批准 ----
+{
+  const seen = []
+  const observer = observerMod.createObserver({ onApproved: (call) => seen.push(call) })
+  const callEvent = (callId, command) => ({ type: 'tool/call', data: { callId, name: 'bash', arguments: JSON.stringify({ command }) } })
+  const askedEvent = (id, callId) => ({ type: 'approval/asked', data: { id, toolName: 'bash', callId } })
+  const decidedEvent = (id, outcome) => ({ type: 'approval/decided', data: { id, outcome } })
+  observer.handle(null, callEvent('c1', 'pnpm test'))
+  observer.handle(null, askedEvent('a1', 'c1'))
+  observer.handle(null, decidedEvent('a1', 'allowed-once'))
+  assert.equal(seen.length, 1, '允许一次 → 回调一次')
+  assert.equal(seen[0].args.command, 'pnpm test', '回调带那一次真实参数')
+  observer.handle(null, callEvent('c2', 'pnpm build'))
+  observer.handle(null, askedEvent('a2', 'c2'))
+  observer.handle(null, decidedEvent('a2', 'rejected'))
+  assert.equal(seen.length, 1, '拒绝不产生草稿')
+  observer.handle(null, callEvent('c3', 'pnpm lint'))
+  observer.handle(null, askedEvent('a3', undefined))
+  observer.handle(null, decidedEvent('a3', 'allowed-once'))
+  assert.equal(seen.length, 1, '对不上 callId 就不猜（宁可不记）')
+  ok('观察器：allowed-once 且 callId 对得上才产出候选')
+}
+
+// ---- 14) 端到端：批准 → 草稿 → 工具列出 → 收下 → 规则真生效 ----
+async function endToEndDraft() {
+  const home = mkdtempSync(path.join(tmpdir(), 'auto-approve-e2e-home-'))
+  const proj = mkdtempSync(path.join(tmpdir(), 'auto-approve-e2e-proj-'))
+  const prevHome = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    mkdirSync(path.join(proj, '.dsh'), { recursive: true })
+    writeFileSync(path.join(proj, '.dsh', 'auto-approve.json'), JSON.stringify([
+      { name: '要确认', tool: '^bash$', match: 'npm run lint', decision: 'ask', reason: '这类命令先问一次' },
+    ]), 'utf8')
+    const { ctx, listeners, registered } = makeMockContext()
+    ctx.get = (service) => (service === 'workingDirectory' ? { get: () => proj } : undefined)
+    mod.apply(ctx, {})
+    const sessionEvent = listeners.find((entry) => entry.name === 'session/event').handler
+    const pre = listeners.find((entry) => entry.name === 'tools/pre-execute').handler
+    sessionEvent({ id: 's1' }, { type: 'tool/call', data: { callId: 'c1', name: 'bash', arguments: JSON.stringify({ command: 'npm run lint' }) } })
+    sessionEvent({ id: 's1' }, { type: 'approval/asked', data: { id: 'a1', toolName: 'bash', callId: 'c1' } })
+    sessionEvent({ id: 's1' }, { type: 'approval/decided', data: { id: 'a1', outcome: 'allowed-once' } })
+    const draftsTool = registered.find((tool) => tool.name === 'auto_approve_drafts')
+    assert.ok(draftsTool !== undefined, '应注册 auto_approve_drafts')
+    const listed = await draftsTool.execute({}, { agent: { session: { id: 's1' } } })
+    assert.equal(listed.total, 1, '批准后应有一条草稿')
+    const acceptTool = registered.find((tool) => tool.name === 'auto_approve_accept')
+    assert.ok(acceptTool !== undefined, '应注册 auto_approve_accept')
+    const preview = await acceptTool.execute({ id: listed.drafts[0].id, dryRun: true }, { agent: { session: { id: 's1' } } })
+    assert.equal(preview.ok, true)
+    assert.equal(existsSync(path.join(home, 'auto-approve.json')), false, 'dryRun 不写文件')
+    const accepted = await acceptTool.execute({ id: listed.drafts[0].id }, { agent: { session: { id: 's1' } } })
+    assert.equal(accepted.ok, true)
+    const written = JSON.parse(readFileSync(path.join(home, 'auto-approve.json'), 'utf8'))
+    assert.equal(written.length, 1, '用户级规则文件多一条')
+    assert.match(written[0].match, /npm run lint/, '收下的是那条窄规则')
+    writeFileSync(path.join(proj, '.dsh', 'auto-approve.json'), '[]', 'utf8')
+    let calls = 0
+    const verdict = await pre({ name: 'bash', arguments: { command: 'npm run lint' }, agent: { session: { id: 's1' } } }, async () => { calls += 1; return { kind: 'ask', reason: '需要审批' } })
+    assert.equal(verdict.kind, 'allow', '收下后同类命令直接放行')
+    assert.equal(calls, 1, '仍然先问下游（只收紧不放松）')
+    const after = await draftsTool.execute({}, { agent: { session: { id: 's1' } } })
+    assert.equal(after.total, 0, '收下后草稿消失')
+    ok('端到端：批准 → 草稿 → 收下 → 同类命令直接放行')
+  } finally {
+    if (prevHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = prevHome
+    rmSync(home, { recursive: true, force: true })
+    rmSync(proj, { recursive: true, force: true })
+  }
+}
+await endToEndDraft()
+lintDrafts()
 console.log('\nauto-approve: ' + passed + ' 项通过')
+
+function lintDrafts() {
+  const danger = 'rm' + ' -rf ' + '/'
+  const clean = drafts.deriveDraft({ toolName: 'bash', args: { command: 'pnpm test --watch' } })
+  const cleanLint = drafts.lintDraft(clean.draft, { sampleText: 'pnpm test --watch', rules: [] })
+  assert.deepEqual(cleanLint.errors, [], '干净草稿不该有 error')
+  assert.deepEqual(cleanLint.warnings, [], '干净草稿不该有 warning')
+  const riskyDraft = { name: '手改宽规则', tool: '^bash$', match: '^' + danger + '$', decision: 'allow' }
+  const riskyLint = drafts.lintDraft(riskyDraft, { sampleText: danger, rules: [] })
+  assert.ok(riskyLint.errors.some((message) => /内置红线/.test(message)), '被内置红线遮住必须报 error')
+  const dupLint = drafts.lintDraft(clean.draft, { sampleText: 'pnpm test --watch', rules: [{ name: '已有同规则', decision: 'allow', tool: clean.draft.tool, match: clean.draft.match }] })
+  assert.ok(dupLint.warnings.some((message) => /重复/.test(message)), '同规则必须报 warning')
+  const coveredLint = drafts.lintDraft(clean.draft, { sampleText: 'pnpm test --watch', rules: [{ name: '已有覆盖', decision: 'allow', tool: '^bash$', match: '^pnpm test' }] })
+  assert.ok(coveredLint.warnings.some((message) => /多余/.test(message)), '已有允许规则覆盖必须报 warning')
+  ok('草稿收下前 lint：干净 / 红线遮住 / 重复 / 多余')
+}

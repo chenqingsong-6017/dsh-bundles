@@ -152,6 +152,74 @@ function createArchivedView({ home, sessionRoot, viewRow, scheduleCountsOf }) {
   };
 }
 
+/**
+ * Subagent Sessions are never user-facing: their ids are bare UUIDs, they carry
+ * `origin: "subagent"` / `delegationDepth > 0`, and the sidebar filters them by
+ * delegation depth. Counting one as an ungrouped user Session would hide (and
+ * later quarantine) a child log that its parent still owns.
+ */
+function createSubagentFilter({ sessionPersistence }) {
+  return async function subagentIds() {
+    const ids = new Set();
+    if (!sessionPersistence || typeof sessionPersistence.list !== 'function') return ids;
+    try {
+      for (const snapshot of await sessionPersistence.list()) {
+        const header = snapshot?.header ?? {};
+        if (header.origin === 'subagent' || Number(header.delegationDepth ?? 0) > 0) {
+          if (typeof header.id === 'string') ids.add(header.id);
+        }
+      }
+    } catch {
+      /* no header index: the id-shape check below still excludes bare UUIDs */
+    }
+    return ids;
+  };
+}
+
+/**
+ * The「未分组」bucket: Sessions on disk that no workspace accounts for and the
+ * archive set does not hide. Deleting a workspace registration keeps its
+ * Session logs (the Host deletes the record, not the Sessions), and a
+ * headless run in an ad-hoc directory never gets an account either — both
+ * end up here, invisible to the archived-only sweep above.
+ */
+function createUngroupedView({ home, sessionRoot, viewRow, scheduleCountsOf, subagentIds }) {
+  return async function ungroupedView() {
+    const { archived, workspaces } = await readArchivedState(home);
+    const accounted = new Set(archived);
+    for (const record of Object.values(workspaces)) for (const id of record?.sessionIds ?? []) accounted.add(id);
+    const children = await subagentIds();
+    const dirs = await scanSessionDirs(sessionRoot);
+    const ids = [...dirs.keys()].filter(
+      (id) => id.startsWith('session-') && ID_RE.test(id) && !accounted.has(id) && !children.has(id),
+    );
+    const scheduleCounts = await scheduleCountsOf(ids);
+    const rows = [];
+    for (const id of ids) {
+      const sessionDirs = dirs.get(id) ?? [];
+      if (sessionDirs.length === 0) continue;
+      rows.push(await viewRow(id, sessionDirs, workspaces, scheduleCounts));
+    }
+    return rows;
+  };
+}
+
+/**
+ * Archive one detached Session. This only writes the registry-global archive
+ * marker (reversible; every grouping surface hides it), which is what puts
+ * the Session on the normal quarantine → retention → purge path. It never
+ * deletes anything.
+ */
+function createArchiveDetached({ workspaceRegistry }) {
+  return async function archiveDetached(id) {
+    if (!workspaceRegistry || typeof workspaceRegistry.archiveSession !== 'function') {
+      throw new Error('workspace registry cannot archive sessions');
+    }
+    await workspaceRegistry.archiveSession(id);
+    return true;
+  };
+}
+
 function workspaceEntity(workspaceRegistry, workspaceId) {
   if (!workspaceRegistry) return undefined;
   try {
@@ -222,6 +290,9 @@ export function createSessionView(deps) {
   const viewRow = createRowReader({ cacheRoot, isResident });
   const scheduleCountsOf = createScheduleCounter(getSchedule);
   const archivedView = createArchivedView({ home, sessionRoot, viewRow, scheduleCountsOf });
+  const subagentIds = createSubagentFilter({ sessionPersistence });
+  const ungroupedView = createUngroupedView({ home, sessionRoot, viewRow, scheduleCountsOf, subagentIds });
+  const archiveDetached = createArchiveDetached({ workspaceRegistry });
   const discard = createDiscard({ home, cacheRoot, workspaceRegistry, isResident });
 
   /** Files a Session produced, as absolute paths. Capped: a sweep is not a dump. */
@@ -244,6 +315,8 @@ export function createSessionView(deps) {
     return {
       home,
       archivedView,
+      ungroupedView,
+      archiveDetached,
       activityOf: (id) => activityKinds(id),
       artifactsOf,
       discard,
@@ -252,5 +325,5 @@ export function createSessionView(deps) {
     };
   }
 
-  return { archivedView, artifactsOf, artifactScan, autoDeps, discard, isResident, cwdBySession };
+  return { archivedView, ungroupedView, archiveDetached, artifactsOf, artifactScan, autoDeps, discard, isResident, cwdBySession };
 }

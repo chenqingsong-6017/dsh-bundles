@@ -30,6 +30,7 @@ DSH 自带的「归档」只是把会话从侧边栏隐藏，磁盘上的日志�
   逐类勾选后一次永久删除，已经不存在的东西不会重复列出。
 - **安全护栏**：仍在运行工作的会话拒绝删除（按 `workspace/session-activity` 判定，不是「在内存里就算运行中」）；`sessionId` 白名单正则；删除路径必须落在 `sessions/` 与投影缓存根内；POST 校验同源；删除前二次确认并显示条数与体积。
 - **失败可读**：被拒绝或失败时逐条列出会话与原因，不再只弹一句 `HTTP 400`。
+- **「未分组」会话也有生命周期（v2.3）**：删工作区只删登记、会话日志会留下；headless 在临时目录跑出来的会话也从不进任何工作区。这些会话在侧边栏落进「未分组」，原先永远没人管——现在超过 `archiveUngroupedDays`（默认 3 天）没动就**自动打归档标记**（可逆、不再显示），之后走同一条 隔离 → 保留期 → 回收 的路。**只加标记，不删东西**。
 
 ## 安装
 
@@ -77,11 +78,24 @@ https://github.com/5D-artist/dsh-archived-purge
   "minArchiveAgeMinutes": 30,
   "skipWithSchedules": true,
   "purgeOnExpiry": true,
-  "notify": true
+  "notify": true,
+  "archiveUngroupedDays": 3
 }
 ```
 
-`enabled: false` 立刻停自动；`purgeOnExpiry: false` 只隔离不清除（held 条目一直留着，等 `auto/purge-expired` 或改回 true）。改完不用重启，下一轮重新读文件。
+`enabled: false` 立刻停自动；`purgeOnExpiry: false` 只隔离不清除（held 条目一直留着，等 `auto/purge-expired` 或改回 true）；`archiveUngroupedDays: 0` 关掉「未分组」那一路。改完不用重启，下一轮重新读文件。
+
+### 未分组会话（v2.3）
+
+侧边栏的「未分组」不是 bug，是宿主的分组规则：**会话有没有归属，只看 `workspace.json` 的 `sessionIds` 记账**。而宿主删工作区时明确「保留目录与每一个会话日志」（`Workspace.delete` 的注释与实现），headless 在临时目录跑出来的会话也从不进记账——两类会话都会掉进「未分组」，且原来的自动清理只认归档会话，看不见它们，于是永远列着。
+
+v2.3 把这一类接进同一条生命周期：
+
+1. 每轮扫描「磁盘上有日志、但没有任何工作区记账、也不在归档集合」的会话；
+2. 超过 `archiveUngroupedDays`（默认 3 天）没动、且 `workspace/session-activity` 判定没有工作在跑 → **写归档标记**（可逆；所有分组视图都不再显示它）；
+3. 之后按上面的正常节奏走 隔离 → 保留期 → 回收。
+
+**只加标记，不删东西**；用户反悔就取消归档，held 条目自动还原。工具 `archived_purge_status` 会报当前「未分组」条数、宽限期与上一轮归档了几条。
 
 ### 取经结论与两处偏差（2026-11-13）
 

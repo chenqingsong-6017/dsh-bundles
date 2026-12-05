@@ -11,6 +11,7 @@
  */
 import { createHash } from 'node:crypto'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { zstdDecompressSync } from 'node:zlib'
 
@@ -35,7 +36,7 @@ export function zstdReady() {
 }
 
 export function defaultSessionsRoot() {
-  const home = process.env.DSH_HOME || 'C:\\Users\\someone\\.dsh'
+  const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
   return path.join(home, 'sessions')
 }
 

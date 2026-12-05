@@ -61,6 +61,38 @@ const lineIndex = (entry) => {
   return `- (${entry.id})${trustMark(entry)}${tag}${date ? ` ${date}` : ''} ${kindMark(entry)}${summary}`
 }
 
+// 2026-11-16 质量闸：把「该不该注入」的判定与 pinned 排序移出 renderMemory（复杂度 71 → 拆纯函数）。
+const isInjectable = (entry, cwd) =>
+  (typeof entry?.supersededBy !== 'string' || entry.supersededBy === '') &&
+  entry?.status !== 'deprecated' &&
+  entry?.inject !== false &&
+  isTrueAt(entry) &&
+  applicableAt(entry, cwd)
+
+const injectableEntries = (allEntries, cwd) => allEntries.filter((entry) => isInjectable(entry, cwd))
+
+// 失效判定（staleAfter 早于今天）：提成模块级纯函数，供 renderMemory 与相关层筛选共用。
+const isExpiredOn = (entry, today) =>
+  typeof entry?.staleAfter === 'string' && DATE_ONLY.test(entry.staleAfter) && entry.staleAfter < today
+
+// 相关层逐条是否收：覆盖率 0 → 不收；覆盖率 top 无条件收；其余要求与 top 的复合分差距不超阈值。
+const shouldTakeRelevant = (item, state) => {
+  if (isExpiredOn(item.entry, state.today)) return false
+  if (!((state.coverageReport.byId?.get(item.entry.id) ?? 0) > 0)) return false
+  if (item.entry.id === state.coverageTopId) return true
+  if (state.relevantCount === 0) return true
+  return item.composite * RELEVANT_COMPOSITE_MARGIN >= state.topComposite
+}
+
+const comparePinned = (a, b) => {
+  const ruleDiff = (b.kind === 'rule' ? 1 : 0) - (a.kind === 'rule' ? 1 : 0)
+  if (ruleDiff !== 0) return ruleDiff
+  const impDiff = effectiveImportance(b) - effectiveImportance(a)
+  if (Math.abs(impDiff) > 0.001) return impDiff
+  const useDiff = Number(b.usedCount ?? 0) - Number(a.usedCount ?? 0)
+  if (useDiff !== 0) return useDiff
+  return recencyOf(b) - recencyOf(a)
+}
 /**
  * 渲染成注入系统提示的块；空记忆返回空串（等于不注入）。
  *
@@ -71,18 +103,8 @@ export function renderMemory(allEntries, options) {
   if (!Array.isArray(allEntries) || allEntries.length === 0) return ''
   // v3.0：工作区条件——workspaces 不匹配当前 cwd 的条目整条不注入（预算不浪费在别处才用得上的规则上）。
   const cwd = typeof options?.cwd === 'string' ? options.cwd : ''
-  // 已失效（被 superseded）或标记 deprecated 的条目只留档，不进提示。
-  const entries = allEntries.filter(
-    (entry) =>
-      (typeof entry?.supersededBy !== 'string' || entry.supersededBy === '') &&
-      entry?.status !== 'deprecated' &&
-      // v3.23：inject:false 的条目只参与 memory_search，不占每轮注入预算。
-      // 依据 Anthropic 官方 context engineering：前置只留硬规则，事实/历史类走 just-in-time 检索。
-      entry?.inject !== false &&
-      // v4.0：invalidAt 已到的条目只留档，不进提示（与 memory_search 的口径一致）。
-      isTrueAt(entry) &&
-      applicableAt(entry, cwd),
-  )
+  // 已失效 / deprecated / inject:false / 已过期 / 不适用本工作区的条目都不进提示（判定见 injectableEntries）。
+  const entries = injectableEntries(allEntries, cwd)
 
   const maxInjectChars =
     Number.isInteger(options?.maxInjectChars) && options.maxInjectChars > 0 ? options.maxInjectChars : 0
@@ -104,8 +126,7 @@ export function renderMemory(allEntries, options) {
   // v3.6 有效性硬门控：staleAfter 已过的条目降级为「只进索引、不给全文」。
   // 依据 2026-10 的 Obsolete-Facts 论文：过时证据进了上下文反而拉低准确率（45%→32%）。
   const todayStr = localDateOf()
-  const isExpired = (entry) =>
-    typeof entry?.staleAfter === 'string' && DATE_ONLY.test(entry.staleAfter) && entry.staleAfter < todayStr
+  const isExpired = (entry) => isExpiredOn(entry, todayStr)
 
   // 第一优先级：pinned 全文（硬规则永远在场）。
   // v4.15②：加**配额**。2026-11-12 真机实测：19 条 pinned 占 2154 字符 = 预算 89.5%，
@@ -114,15 +135,7 @@ export function renderMemory(allEntries, options) {
   //   核心层 ≤ CORE_INJECT_SHARE；溢出的 pinned **降到索引行**（不丢），仍可被 memory_search 找回。
   // 排序口径：rule 优先 → 重要度 → 使用次数 → 新近；真装不下时先降级最不关键的那条。
   const pinnedAll = entries.filter((item) => item.pinned)
-  const pinnedOrder = [...pinnedAll].sort((a, b) => {
-    const ruleDiff = (b.kind === 'rule' ? 1 : 0) - (a.kind === 'rule' ? 1 : 0)
-    if (ruleDiff !== 0) return ruleDiff
-    const impDiff = effectiveImportance(b) - effectiveImportance(a)
-    if (Math.abs(impDiff) > 0.001) return impDiff
-    const useDiff = Number(b.usedCount ?? 0) - Number(a.usedCount ?? 0)
-    if (useDiff !== 0) return useDiff
-    return recencyOf(b) - recencyOf(a)
-  })
+  const pinnedOrder = [...pinnedAll].sort(comparePinned)
   const coreBudget = Math.floor(maxInjectChars * CORE_INJECT_SHARE)
   // v4.15②：索引层保底（22%）。相关层不能把这块吃光——否则「每轮只看见 pinned + 2 条相关」又把库藏起来。
   const indexFloor = Math.floor(maxInjectChars * INDEX_INJECT_FLOOR_SHARE)
@@ -144,6 +157,12 @@ export function renderMemory(allEntries, options) {
   let relevanceSeen = 0
   const queryText = typeof options?.query === 'string' ? options.query.trim() : ''
   const currentScope = typeof options?.scope === 'string' ? options.scope : ''
+  // v4.17（2026-11-14）：相关层条数上限改为可配置，默认仍是 2。
+  // 为什么：A 轴账本显示 42.3% 的真实问法有 ≥3 条相关（机器预标，未人审），
+  // 而 MAX_RELEVANT 是硬编码——要验证"3 条是否更好"必须能不改进源码就做 A/B。
+  // 默认值不动：在拿到人审标签与任务效果之前，不改变生产行为。
+  const maxRelevant =
+    Number.isInteger(options?.maxRelevant) && options.maxRelevant > 0 ? options.maxRelevant : MAX_RELEVANT
   if (queryText !== '') {
     const scored = scoreEntries(entries.filter((item) => !item.pinned), queryText)
       .map((item) => ({
@@ -206,17 +225,10 @@ export function renderMemory(allEntries, options) {
       // （实测长句「这个评测套件发到 GitHub 上了吗」：covTop=m78 0.65，相关层却只有 m71）。
       // 改成 continue 后，覆盖率 top 一定能走到，而且不会挤占正常排序所占的位置（试过「先占位」，短问法/换皮各掉 5 条）。
       for (const item of ranked) {
-        if (relevant.length >= MAX_RELEVANT) break
-        if (isExpired(item.entry)) continue
-        // v3.9（A2）：门槛由「top 条目」判，但相关层是按 scoreEntries 排序选的，两者不同源 ——
-        // 实测 query「python快排」过门 0.39，注入的却是跟 query 零内容单元重合的条目（只靠单字「快」）。
-        // 这里要求被注入的条目自身至少有一个内容单元命中。
-        if (!((coverageReport.byId?.get(item.entry.id) ?? 0) > 0)) continue
-        // v3.11：复合分差太多的不再补（避免第二条把第一条挤成噪音）。
-        // v3.13：覆盖率 top 例外 —— 它是「这两条真的相关」的最强证据，不因复合分低被跳过；
-        // 但仍受 MAX_RELEVANT 与预算约束。
-        const isCoverageTop = item.entry.id === coverageTopId
-        if (!isCoverageTop && relevant.length > 0 && item.composite * RELEVANT_COMPOSITE_MARGIN < topComposite) continue
+        if (relevant.length >= maxRelevant) break
+        // 逐条筛选见 shouldTakeRelevant（v3.9 覆盖率 0 不收 / v3.13 覆盖率 top 无条件收 / 其余看复合分差距）。
+        const state = { coverageReport, coverageTopId, relevantCount: relevant.length, topComposite, today: todayStr }
+        if (!shouldTakeRelevant(item, state)) continue
         const cost = lineRelevant(item.entry).length + 1
         if (spent + cost > cap) break
         relevant.push(item.entry)

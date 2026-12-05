@@ -9,11 +9,12 @@
  * 不做任何删除。
  */
 import { existsSync, readFileSync, statSync } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import { DEFAULT_STORE, defaultSessionsRoot, loadState, walkSessionFiles } from './core.js'
 
 export function defaultWorkspaceStore() {
-  const home = process.env.DSH_HOME || 'C:\\Users\\someone\\.dsh'
+  const home = process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
   return path.join(home, 'storages', 'workspace.json')
 }
 
